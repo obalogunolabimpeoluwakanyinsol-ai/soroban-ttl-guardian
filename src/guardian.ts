@@ -30,14 +30,14 @@ export class TTLGuardian {
   protected readonly logger: Logger;
   protected readonly server: SorobanRpc.Server;
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
-  protected readonly avgCloseSeconds: number;
+  protected readonly ledgerCloseSeconds: number;
 
   constructor(config: GuardianConfig, notifier: Notifier = new ConsoleNotifier()) {
     this.config = config;
     this.notifier = notifier;
     this.logger = new Logger(config.logFile);
     this.server = new SorobanRpc.Server(config.rpcUrl);
-    this.avgCloseSeconds = config.ledgerCloseSeconds;
+    this.ledgerCloseSeconds = config.ledgerCloseSeconds;
   }
 
   protected buildLedgerKey(contractId: string, key?: LedgerKeyXdr): xdr.LedgerKey {
@@ -67,13 +67,13 @@ export class TTLGuardian {
     const latestLedger = response.latestLedger;
     const expirationLedger = entry.liveUntilLedgerSeq ?? 0;
     const ttlLedgers = Math.max(0, expirationLedger - latestLedger);
-    const ttlEstimatedDays = ledgersToDays(ttlLedgers, this.avgCloseSeconds);
+    const ttlEstimatedDays = ledgersToDays(ttlLedgers, this.ledgerCloseSeconds);
     this.logger.log('check', { ttlLedgers, ttlEstimatedDays, expirationLedger, latestLedger }, contractId, key);
     return { contractId, key, ttlLedgers, ttlEstimatedDays };
   }
 
   async extendEntry(contractId: string, key: LedgerKeyXdr | undefined, extendToDays: number): Promise<TtlExtendResult> {
-    const extendToLedgers = daysToLedgers(extendToDays, this.avgCloseSeconds);
+    const extendToLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
     const ledgerKey = this.buildLedgerKey(contractId, key);
 
     this.logger.log('extend_attempt', { extendToDays, extendToLedgers }, contractId, key);
@@ -271,8 +271,8 @@ export class TTLGuardian {
       const { ttlLedgers, ttlEstimatedDays } = checkResult;
 
       // Convert thresholds to ledgers using current avg close time
-      const warnLedgers = daysToLedgers(warnThresholdDays, this.avgCloseSeconds);
-      const criticalLedgers = daysToLedgers(criticalThresholdDays, this.avgCloseSeconds);
+      const warnLedgers = daysToLedgers(warnThresholdDays, this.ledgerCloseSeconds);
+      const criticalLedgers = daysToLedgers(criticalThresholdDays, this.ledgerCloseSeconds);
 
       if (ttlLedgers <= criticalLedgers) {
         // Critical: fire alert (but still try to extend)

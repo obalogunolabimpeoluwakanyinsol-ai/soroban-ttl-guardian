@@ -2,19 +2,22 @@
 
 ## Before you start
 
-Check existing issues before opening new ones. For security vulnerabilities, see [SECURITY.md](SECURITY.md) — do not open public issues for security bugs.
+Check existing issues before opening new ones. For security vulnerabilities, follow the
+private reporting process in [SECURITY.md](SECURITY.md) — do not open public issues for
+security bugs.
 
 ## Development setup
 
 ```bash
-npm install
+npm ci             # install exactly what package-lock.json pins
 npm run typecheck   # must be clean
 npm run lint        # must be clean
 npm test            # all tests must pass
 npm run build       # must succeed
 ```
 
-All four checks must pass before submitting a PR.
+All five checks must pass before submitting a PR. Always install with `npm ci`, not
+`npm install`, so your local dependency tree matches the lockfile CI uses.
 
 ## What we accept
 

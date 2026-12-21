@@ -2,11 +2,13 @@
  * soroban-ttl-guardian — Core types
  *
  * TTL is always denominated in ledgers on Stellar. The service converts human-configured
- * "days" thresholds to ledger counts using a periodically-recomputed average ledger
- * close time (never a hardcoded constant).
+ * "days" thresholds to ledger counts using the configured `ledgerCloseSeconds` value
+ * (default 5 s). Close time is never measured at runtime.
  */
 
 import { z } from 'zod';
+
+import { FALLBACK_CLOSE_SECONDS } from './ledger';
 
 // ---------------------------------------------------------------------------
 // Config schema (validated with zod at startup)
@@ -66,9 +68,10 @@ export const GuardianConfigSchema = z.object({
   feePayerSecret: z.string().min(1),
   /** Minimum fee-payer XLM balance before a low-balance critical alert fires */
   feePayerMinBalanceXlm: z.number().positive().default(10),
-  /** Assumed ledger close time in seconds used to convert days ↔ ledgers.
-   *  Defaults to 5 s (Stellar mainnet target). Override for testnet or custom networks. */
-  ledgerCloseSeconds: z.number().positive().default(5),
+  /** Ledger close time in seconds used to convert days ↔ ledgers.
+   *  Defaults to 5 s (Stellar mainnet target). Override for testnet or custom networks.
+   *  The value is never measured from the network. */
+  ledgerCloseSeconds: z.number().positive().default(FALLBACK_CLOSE_SECONDS),
   /** Entries to watch */
   entries: z.array(WatchEntrySchema).min(1),
   /** Path to the append-only log file */
@@ -88,7 +91,7 @@ export interface TtlCheckResult {
   key: LedgerKeyXdr | undefined;
   /** Current TTL in ledgers remaining. */
   ttlLedgers: number;
-  /** Estimated TTL in days, computed from current avg ledger close time. */
+  /** Estimated TTL in days, computed from the configured ledger close time. */
   ttlEstimatedDays: number;
 }
 

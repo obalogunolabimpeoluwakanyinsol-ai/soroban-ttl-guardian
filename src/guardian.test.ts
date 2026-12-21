@@ -8,7 +8,7 @@
 import { TTLGuardian } from './guardian';
 import { GuardianConfig, LedgerKeyXdr, EntryReport, FeePayerStatus, GuardianReport, GuardianConfigSchema } from './types';
 import { Notifier } from './notifier';
-import { ledgersToDays, daysToLedgers, computeAvgCloseSeconds, FALLBACK_CLOSE_SECONDS } from './ledger';
+import { ledgersToDays, daysToLedgers, FALLBACK_CLOSE_SECONDS } from './ledger';
 import * as fs from 'fs';
 
 // ---------------------------------------------------------------------------
@@ -77,7 +77,7 @@ class TestGuardian extends TTLGuardian {
     if (this.mockCheckError) throw this.mockCheckError;
     const mapKey = `${contractId}:${key ?? '__instance__'}`;
     const ttlLedgers = this.mockTtlLedgers.get(mapKey) ?? 100000;
-    const ttlEstimatedDays = ledgersToDays(ttlLedgers, this.avgCloseSeconds);
+    const ttlEstimatedDays = ledgersToDays(ttlLedgers, this.ledgerCloseSeconds);
     this.logger.log('check', { ttlLedgers, ttlEstimatedDays }, contractId, key);
     return { contractId, key, ttlLedgers, ttlEstimatedDays };
   }
@@ -88,7 +88,7 @@ class TestGuardian extends TTLGuardian {
       this.logger.log('extend_failure', { error: this.mockExtendError.message }, contractId, key);
       throw this.mockExtendError;
     }
-    const newTtlLedgers = daysToLedgers(extendToDays, this.avgCloseSeconds);
+    const newTtlLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
     this.logger.log('extend_success', { txHash: 'mock-tx', newTtlLedgers }, contractId, key);
     return { contractId, key, txHash: 'mock-tx-hash', newTtlLedgers };
   }
@@ -99,7 +99,7 @@ class TestGuardian extends TTLGuardian {
 // ---------------------------------------------------------------------------
 
 describe('ledger helpers', () => {
-  test('ledgersToDays uses avgCloseSeconds correctly', () => {
+  test('ledgersToDays uses ledgerCloseSeconds correctly', () => {
     expect(ledgersToDays(86400, 1)).toBeCloseTo(1); // 86400 ledgers at 1s each = 1 day
     expect(ledgersToDays(14400, 6)).toBeCloseTo(1); // 14400 ledgers at 6s each = 1 day
     expect(ledgersToDays(0, 6)).toBe(0);
@@ -120,14 +120,11 @@ describe('ledger helpers', () => {
     expect(Math.abs(backToDays - days)).toBeLessThan(avgClose / 86400 + 0.001);
   });
 
-  test('computeAvgCloseSeconds returns correct avg', () => {
-    const avg = computeAvgCloseSeconds(1000, 1000000, 1100, 1000600);
-    expect(avg).toBeCloseTo(6); // 600 seconds / 100 ledgers
-  });
-
-  test('computeAvgCloseSeconds falls back when delta is zero or negative', () => {
-    expect(computeAvgCloseSeconds(1000, 100, 1000, 200)).toBe(FALLBACK_CLOSE_SECONDS);
-    expect(computeAvgCloseSeconds(1100, 200, 1000, 300)).toBe(FALLBACK_CLOSE_SECONDS);
+  test('computeAvgCloseSeconds helper has been removed (close time is configured, never measured)', () => {
+    // The guardian no longer ships a runtime close-time estimator: conversion
+    // always uses config.ledgerCloseSeconds. Importing the removed helper must fail.
+    const ledger = jest.requireActual('./ledger') as Record<string, unknown>;
+    expect(ledger.computeAvgCloseSeconds).toBeUndefined();
   });
 });
 
@@ -142,7 +139,7 @@ describe('TTLGuardian.runOnce', () => {
     const spy = new SpyNotifier();
     const guardian = new TestGuardian(makeConfig(), spy);
 
-    // TTL well above warn threshold (7 days = 100800 ledgers at 6s)
+    // TTL well above warn threshold
     guardian.setMockTtl(CONTRACT_ID, undefined, 200000);
 
     const report = await guardian.runOnce();
@@ -156,7 +153,7 @@ describe('TTLGuardian.runOnce', () => {
     const spy = new SpyNotifier();
     const guardian = new TestGuardian(makeConfig(), spy);
 
-    // TTL at exactly warn threshold (7 days at FALLBACK_CLOSE_SECONDS=6s = 100800 ledgers)
+    // TTL at exactly warn threshold (7 days at FALLBACK_CLOSE_SECONDS=5s = 120960 ledgers)
     const warnLedgers = daysToLedgers(7, FALLBACK_CLOSE_SECONDS);
     guardian.setMockTtl(CONTRACT_ID, undefined, warnLedgers);
 
@@ -173,7 +170,7 @@ describe('TTLGuardian.runOnce', () => {
     const spy = new SpyNotifier();
     const guardian = new TestGuardian(makeConfig(), spy);
 
-    // TTL at exactly critical threshold (2 days at 6s = 28800 ledgers)
+    // TTL at exactly critical threshold (2 days at 5s = 34560 ledgers)
     const criticalLedgers = daysToLedgers(2, FALLBACK_CLOSE_SECONDS);
     guardian.setMockTtl(CONTRACT_ID, undefined, criticalLedgers);
 
@@ -689,7 +686,7 @@ describe('extendEntry regression — footprint is read-only and extendTo is rela
       key: LedgerKeyXdr | undefined,
       extendToDays: number,
     ): Promise<{ contractId: string; key: LedgerKeyXdr | undefined; txHash: string; newTtlLedgers: number }> {
-      const extendToLedgers = daysToLedgers(extendToDays, this.avgCloseSeconds);
+      const extendToLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
       const ledgerKey = this.buildLedgerKey(contractId, key);
 
       const keypair = StellarKeypair.fromSecret(TEST_SECRET);
@@ -794,7 +791,7 @@ describe('extendEntry — extend_success vs extend_failure log based on TTL chan
       // First call = before extend, second call = after extend
       const ttlLedgers = this.callCount === 0 ? this.ttlBeforeExtend : this.ttlAfterExtend;
       this.callCount++;
-      return { contractId, key, ttlLedgers, ttlEstimatedDays: ledgersToDays(ttlLedgers, this.avgCloseSeconds) };
+      return { contractId, key, ttlLedgers, ttlEstimatedDays: ledgersToDays(ttlLedgers, this.ledgerCloseSeconds) };
     }
 
     override async extendEntry(
@@ -802,7 +799,7 @@ describe('extendEntry — extend_success vs extend_failure log based on TTL chan
       key: LedgerKeyXdr | undefined,
       extendToDays: number,
     ): Promise<{ contractId: string; key: LedgerKeyXdr | undefined; txHash: string; newTtlLedgers: number }> {
-      const extendToLedgers = daysToLedgers(extendToDays, this.avgCloseSeconds);
+      const extendToLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
       const txHash = 'test-hash';
 
       // Replicate the Issue 2 fix logic directly

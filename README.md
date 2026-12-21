@@ -26,10 +26,22 @@ Think of it as ecosystem plumbing. Each team that deploys this is one fewer team
 
 ### 1. Install
 
+This package is not published to npm (`registry.npmjs.org/soroban-ttl-guardian`
+returns 404). Build it from source:
+
 ```bash
-npm install -g soroban-ttl-guardian
-# or run locally:
-npm install && npm run build
+git clone <your-fork-url> soroban-ttl-guardian
+cd soroban-ttl-guardian
+npm ci
+npm run build
+# CLI entry point is now dist/cli.js — run it with:
+node dist/cli.js --help
+```
+
+Optionally link it locally so `ttl-guardian` resolves on your PATH:
+
+```bash
+npm link
 ```
 
 ### 2. Create a config file
@@ -54,18 +66,21 @@ npm install && npm run build
 
 ### 3. Run
 
+Built from source as above, the CLI is `dist/cli.js`. If you ran `npm link`, the
+bare `ttl-guardian` command also works.
+
 ```bash
 # Check TTL for a contract instance
-ttl-guardian check --config config.json --contract C...
+node dist/cli.js check --config config.json --contract C...
 
 # Extend TTL manually
-ttl-guardian extend --config config.json --contract C... --days 30
+node dist/cli.js extend --config config.json --contract C... --days 30
 
 # Run once (check all entries, extend any below warn threshold)
-ttl-guardian run --config config.json
+node dist/cli.js run --config config.json
 
 # Run continuously every 60 minutes
-ttl-guardian run --config config.json --interval 60
+node dist/cli.js run --config config.json --interval 60
 ```
 
 ---
@@ -78,6 +93,7 @@ ttl-guardian run --config config.json --interval 60
 | `networkPassphrase` | string | required | Stellar network passphrase |
 | `feePayerSecret` | string | required | Secret key for the account paying extension fees |
 | `feePayerMinBalanceXlm` | number | `10` | XLM balance below which a critical alert fires |
+| `ledgerCloseSeconds` | number | `5` | Ledger close time in seconds used to convert days ↔ ledgers; never measured from the network |
 | `logFile` | string | `ttl-guardian.log` | Path to the append-only NDJSON log |
 | `entries` | array | required | List of entries to watch (see below) |
 
@@ -111,7 +127,10 @@ If `keys` is omitted, only the contract instance TTL is watched. If `keys` is pr
 
 ## Pluggable notifier
 
-The `Notifier` interface lets you route critical alerts to any channel:
+The `Notifier` interface lets you route critical alerts to any channel. The example
+below is compiled automatically by `npm run check:readme-examples`; install the
+package from a local checkout (`npm install /path/to/soroban-ttl-guardian`) so the
+import resolves.
 
 ```typescript
 import { Notifier, EntryReport, FeePayerStatus, GuardianReport } from 'soroban-ttl-guardian';

@@ -129,3 +129,45 @@ Added alongside the existing `*.log` and `.env` rules.
 The Design decisions section claimed the average ledger close time is
 "periodically-recomputed". It is not — it uses the `ledgerCloseSeconds` config value
 (default 5 s). Updated to accurately describe the behaviour.
+
+## 2026-12-21
+
+### Branch: `group-a-docs-truth`
+
+**Docs truth pass — ledger close time**
+- The architecture page claimed the day↔ledger conversion used an average close time
+  recomputed on every `checkEntry` call through `refreshAvgCloseSeconds()`. No such
+  method exists anywhere in the source; the shipped helper `computeAvgCloseSeconds`
+  had no caller outside its own tests. The conversion actually uses the configured
+  `ledgerCloseSeconds` value (default 5 s).
+- Removed the dead helper and replaced its two tests with one asserting the export is
+  gone. `ARCHITECTURE.md`, `README.md`, `src/types.ts` and `src/ledger.ts` now all
+  state the single truth: conversion uses the configured close time, never a measured
+  average. The internal field was renamed `avgCloseSeconds` → `ledgerCloseSeconds`.
+- The architecture page's "fallback constant (6 seconds)" also disagreed with the
+  code default of 5 seconds; both now say 5 seconds.
+
+**Docs truth pass — security wording, install steps, contributing**
+- `SECURITY.md` told operators to "use environment variable substitution" for the
+  secret key; no such feature existed (no `process.env` read anywhere). Replaced with
+  an accurate description of today's only supported input (the config file) and
+  permission guidance. Wording will change again once the environment-variable input
+  lands.
+- `README.md` told users to `npm install -g soroban-ttl-guardian`; the registry returns
+  404 for the package. Replaced with build-from-source steps using `npm ci` and
+  `node dist/cli.js`, plus an optional `npm link` note. Added the missing
+  `ledgerCloseSeconds` row to the config reference table and corrected the CLI examples
+  to invoke `dist/cli.js`.
+- `CONTRIBUTING.md` said `npm install`; with a lockfile the reproducible command is
+  `npm ci`. Updated, and the development-setup list now names all five required
+  checks.
+
+**Repository scaffolding**
+- Added `.github/ISSUE_TEMPLATE/bug_report.yml`, `.github/ISSUE_TEMPLATE/feature_request.yml`
+  and `.github/pull_request_template.md`.
+- Added `docs/claims-audit.md`: a row-per-claim table over `README.md`,
+  `ARCHITECTURE.md` and `SECURITY.md`, each row citing the code that proves it or
+  explicitly marked as intended behaviour. The README config example was parsed
+  against the live schema before being marked verified.
+- Marked `docs/testnet-dryrun.md` as a historical, non-replayable manual transcript
+  at the top of the file.

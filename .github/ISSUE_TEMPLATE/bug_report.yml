@@ -1,0 +1,55 @@
+name: Bug report
+description: Something in the guardian does not behave as documented.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What the guardian did, and what you expected instead.
+      placeholder: |
+        The run report said entry status=extended, but the TTL on-chain was unchanged.
+        I expected the entry to be reported as an error.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands and config (redact the secret key — never paste feePayerSecret).
+      placeholder: |
+        1. config.json with one entry, warnThresholdDays 7, extendToDays 30
+        2. node dist/cli.js run --config config.json
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Package version, or the commit you built from.
+    validations:
+      required: true
+
+  - type: input
+    id: network
+    attributes:
+      label: Network
+      description: testnet, mainnet, or another passphrase.
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      description: Lines from the NDJSON log or stderr. Redact secrets first.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I redacted every secret key, seed phrase, and token from this report.
+          required: true
+        - label: This is a defect in the guardian, not in the RPC endpoint or the network itself.
+          required: true

@@ -24,8 +24,10 @@ You will receive acknowledgment within 48 hours. We aim for a fix and coordinate
 
 The guardian config file contains a `feePayerSecret` — a Stellar secret key. Protect it accordingly:
 
-- Do not commit config files to version control
-- Use environment variable substitution or a secrets manager in production
+- Do not commit config files to version control (`config.json` is git-ignored)
+- Provide the secret through your own secret-management practice: for now the config
+  file is the only supported input, so keep its permissions strict (e.g. `chmod 600`)
+  and keep the file out of any shared or backed-up location you do not control
 - The fee-payer account should hold only enough XLM to cover extension fees, not your main operational funds
 
 ## Scope for security reports
