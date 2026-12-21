@@ -26,6 +26,7 @@ import { exitCodeForReport, renderRunOutput } from './output';
 import { runCli } from './cli';
 import { EntryReport, FeePayerStatus, GuardianConfig, GuardianReport } from './types';
 import { Notifier } from './notifier';
+import { encodeRawLedgerEntry } from './entrydecode';
 
 const CONTRACT_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4';
 const FEE_SECRET = Keypair.random().secret(); // throwaway fixture key, generated at run time
@@ -104,16 +105,14 @@ function instanceEntryB64(contractId: string): string {
     executable: xdr.ContractExecutable.contractExecutableWasm(xdr.Hash.fromXDR(WASM_HASH_BYTES)),
     storage: null,
   });
-  const data = xdr.LedgerEntryData.contractData(
-    new xdr.ContractDataEntry({
-      contract: scAddressFor(contractId),
-      key: xdr.ScVal.scvLedgerKeyContractInstance(),
-      durability: xdr.ContractDataDurability.persistent(),
-      val: xdr.ScVal.scvContractInstance(instance),
-      ext: contractDataEntryExt(),
-    }),
-  );
-  return ledgerEntryB64(data);
+  const payload = new xdr.ContractDataEntry({
+    contract: scAddressFor(contractId),
+    key: xdr.ScVal.scvLedgerKeyContractInstance(),
+    durability: xdr.ContractDataDurability.persistent(),
+    val: xdr.ScVal.scvContractInstance(instance),
+    ext: contractDataEntryExt(),
+  });
+  return encodeRawLedgerEntry('contractData', payload);
 }
 
 function codeEntryB64(hash: Buffer): string {
@@ -136,27 +135,30 @@ function archivalEntryB64(maxEntryTtl: number): string {
     evictionScanSize: 1,
     startingEvictionScanLevel: 1,
   }) as unknown as never);
-  return ledgerEntryB64(xdr.LedgerEntryData.configSetting(
-    xdr.ConfigSettingEntry.configSettingStateArchival(settings),
-  ));
+  // Encode in the raw RPC wire format: arm disc + config-setting union disc + struct + ext.
+  const archivalIdValue = (xdr.ConfigSettingId.configSettingStateArchival() as unknown as { value: number }).value;
+  const disc2 = Buffer.alloc(4);
+  disc2.writeUInt32BE(archivalIdValue, 0);
+  const settingsBytes = settings.toXDR() as unknown as Buffer;
+  return encodeRawLedgerEntry('configSetting', {
+    toXDR: (): string => Buffer.concat([disc2, settingsBytes]).toString('base64'),
+  });
 }
 
 function accountEntryB64(publicKey: string, balanceStroops: number): string {
   const AccountEntryExtCtor = xdr.AccountEntryExt as unknown as new (arm: number) => never;
-  const data = xdr.LedgerEntryData.account(
-    new xdr.AccountEntry(({
-      accountId: Keypair.fromPublicKey(publicKey).xdrPublicKey(),
-      balance: BigInt(balanceStroops),
-      seqNum: 0n,
-      numSubEntries: 0,
-      flags: 0,
-      homeDomain: '',
-      thresholds: Buffer.alloc(4),
-      signers: [],
-      ext: new AccountEntryExtCtor(0),
-    }) as unknown as never),
-  );
-  return ledgerEntryB64(data);
+  const payload = new xdr.AccountEntry(({
+    accountId: Keypair.fromPublicKey(publicKey).xdrPublicKey(),
+    balance: BigInt(balanceStroops),
+    seqNum: 0n,
+    numSubEntries: 0,
+    flags: 0,
+    homeDomain: '',
+    thresholds: Buffer.alloc(4),
+    signers: [],
+    ext: new AccountEntryExtCtor(0),
+  }) as unknown as never);
+  return encodeRawLedgerEntry('account', payload);
 }
 
 /** Reads the name of a durability enum value. */
@@ -228,14 +230,32 @@ class FakeRpc {
               xdr: archivalEntryB64(this.scenario.maxEntryTtl ?? 1_000_000),
             };
           }
+          // Account entries need XDR for sequence number decoding. The guardian
+          // now reads the account via getLedgerEntries instead of the removed
+          // getAccount RPC method. Detect account keys by their ledger key arm
+          // and return an account entry with sequence 0.
+          try {
+            const ledgerKey = xdr.LedgerKey.fromXDR(keyB64, 'base64');
+            if (ledgerKey.switch().name === 'account') {
+              const pubKeyBytes = Buffer.from(ledgerKey.account().accountId().ed25519() as unknown as Buffer);
+              const publicKey = StrKey.encodeEd25519PublicKey(pubKeyBytes);
+              const queue = this.scenario.ttlsByKey?.[keyB64];
+              const ttl = queue ? (queue.length > 1 ? queue.shift() as number : queue[0]) : 0;
+              return {
+                key: keyB64,
+                liveUntilLedgerSeq: ttl === 0 ? 0 : LATEST_LEDGER + ttl,
+                xdr: accountEntryB64(publicKey, 10_000_000_000),
+              };
+            }
+          } catch {
+            // not an account key; fall through to default
+          }
           const queue = this.scenario.ttlsByKey?.[keyB64] ?? [500000];
           const ttl = queue.length > 1 ? queue.shift() as number : queue[0];
           return { key: keyB64, liveUntilLedgerSeq: LATEST_LEDGER + ttl };
         });
         return { entries, latestLedger: LATEST_LEDGER };
       }
-      case 'getAccount':
-        return { id: String(params.address), sequence: '100' };
       case 'simulateTransaction': {
         const readOnly = footprintOf(String(params.transaction)).readOnly();
         const data = new SorobanDataBuilder().setReadOnly(readOnly).build();
@@ -405,6 +425,44 @@ describe('B4: extendToDays above the network maxEntryTtl is rejected', () => {
     await expect(guardian.runOnce()).rejects.toThrow(/maxEntryTtl/i);
     await expect(guardian.runOnce()).rejects.toThrow(/518400/);
     await expect(guardian.runOnce()).rejects.toThrow(/100000/);
+  });
+
+  // Boundary, observed live on testnet (docs/live-proof.md): the network
+  // rejects extendFootprintTtl with extendTo == maxEntryTtl and accepts
+  // extendTo == maxEntryTtl - 1. The startup guard must match that boundary.
+  function daysForExactLedgers(ledgers: number): number {
+    return ((ledgers - 0.5) * 5) / 86400;
+  }
+
+  function configWithExtendToDays(extendToDays: number): Partial<GuardianConfig> {
+    return {
+      entries: [
+        {
+          contractId: CONTRACT_ID,
+          warnThresholdDays: 1,
+          criticalThresholdDays: 0.5,
+          extendToDays,
+        },
+      ],
+    };
+  }
+
+  test('extendToDays converting to exactly maxEntryTtl ledgers is rejected at startup', async () => {
+    const { guardian } = guardianWith(
+      scenario(),
+      configWithExtendToDays(daysForExactLedgers(MAX_TTL)),
+    );
+    await expect(guardian.runOnce()).rejects.toThrow(/maxEntryTtl/i);
+  });
+
+  test('extendToDays converting to exactly maxEntryTtl - 1 ledgers is accepted', async () => {
+    const { guardian } = guardianWith(
+      scenario(),
+      configWithExtendToDays(daysForExactLedgers(MAX_TTL - 1)),
+    );
+    const report = await guardian.runOnce();
+    expect(report.networkMaxEntryTtlLedgers).toBe(MAX_TTL);
+    expect(report.entries.every((e) => e.status === 'ok')).toBe(true);
   });
 
   test('the check can be bypassed explicitly (live-proof script only)', async () => {
