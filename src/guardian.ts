@@ -1,49 +1,157 @@
 import {
-  SorobanRpc,
-  TransactionBuilder,
-  SorobanDataBuilder,
+  Account,
   Keypair,
   Operation,
-  xdr,
+  SorobanDataBuilder,
   StrKey,
+  TransactionBuilder,
+  xdr,
 } from '@stellar/stellar-sdk';
+
 import {
+  EntryKind,
+  EntryReport,
+  FEE_PAYER_SECRET_ENV_VAR,
+  FeePayerStatus,
   GuardianConfig,
+  GuardianOptions,
   GuardianReport,
   LedgerKeyXdr,
   TtlCheckResult,
   TtlExtendResult,
-  EntryReport,
-  FeePayerStatus,
   WatchEntry,
+  WatchTarget,
 } from './types';
 import { Notifier, ConsoleNotifier } from './notifier';
 import { Logger } from './logger';
-import {
-  ledgersToDays,
-  daysToLedgers,
-} from './ledger';
+import { daysToLedgers, ledgersToDays } from './ledger';
 
+/** One entry as returned by the raw getLedgerEntries JSON-RPC method. */
+interface RawLedgerEntry {
+  /** base64 LedgerKey XDR */
+  key: string;
+  liveUntilLedgerSeq?: number;
+  /** base64 LedgerEntry XDR */
+  xdr?: string;
+}
+
+interface RawLedgerEntriesResult {
+  entries: RawLedgerEntry[];
+  latestLedger: number;
+}
+
+interface RawGetAccountResult {
+  id: string;
+  sequence: string;
+}
+
+interface RawSendTransactionResult {
+  status: string;
+  hash?: string;
+  errorResultXdr?: string;
+}
+
+interface RawGetTransactionResult {
+  status: string;
+  resultXdr?: string;
+}
+
+interface RawSimulateResult {
+  sorobanData?: string;
+  minResourceFee?: string;
+}
+
+/**
+ * TTLGuardian watches Soroban ledger entries (contract instances, contract code
+ * entries, and configured storage keys) and extends their TTL with
+ * extendFootprintTtl transactions before they expire.
+ *
+ * All RPC reads and confirmation go through raw JSON-RPC requests issued with
+ * fetch; the SDK is used only to build, sign and encode transactions. The
+ * SDK's getTransaction parser is deliberately not used: it cannot decode the
+ * result XDR of extendFootprintTtl transactions, which previously led to
+ * error-message matching that could mask real failures.
+ */
 export class TTLGuardian {
   protected readonly config: GuardianConfig;
   protected readonly notifier: Notifier;
-  protected readonly logger: Logger;
-  protected readonly server: SorobanRpc.Server;
-  private intervalHandle: ReturnType<typeof setInterval> | null = null;
+  public readonly logger: Logger;
   protected readonly ledgerCloseSeconds: number;
+  protected readonly fetchImpl: typeof fetch;
+  protected readonly pollAttempts: number;
+  protected readonly pollDelayMs: number;
+  protected readonly skipMaxTtlValidation: boolean;
+  protected readonly onSubmit?: (unsignedXdr: string, signedXdr: string) => void;
+  private intervalHandle: ReturnType<typeof setInterval> | null = null;
+  private runInProgress = false;
+  private maxEntryTtlLedgers: number | null = null;
+  private readonly codeKeyCache = new Map<string, xdr.LedgerKey>();
 
-  constructor(config: GuardianConfig, notifier: Notifier = new ConsoleNotifier()) {
+  constructor(
+    config: GuardianConfig,
+    notifier: Notifier = new ConsoleNotifier(),
+    options: GuardianOptions = {},
+  ) {
     this.config = config;
     this.notifier = notifier;
     this.logger = new Logger(config.logFile);
-    this.server = new SorobanRpc.Server(config.rpcUrl);
     this.ledgerCloseSeconds = config.ledgerCloseSeconds;
+    this.fetchImpl = options.fetchImpl ?? (globalThis.fetch as typeof fetch);
+    this.pollAttempts = options.pollAttempts ?? 20;
+    this.pollDelayMs = options.pollDelayMs ?? 1500;
+    this.skipMaxTtlValidation = options.skipMaxTtlValidation ?? false;
+    this.onSubmit = options.onSubmit;
   }
 
-  protected buildLedgerKey(contractId: string, key?: LedgerKeyXdr): xdr.LedgerKey {
-    if (key !== undefined) {
-      return xdr.LedgerKey.fromXDR(key, 'base64');
+  // -------------------------------------------------------------------------
+  // RPC plumbing (raw JSON-RPC over fetch)
+  // -------------------------------------------------------------------------
+
+  protected async rpc<T>(method: string, params: Record<string, unknown>): Promise<T> {
+    const response = await this.fetchImpl(this.config.rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    if (!response.ok) {
+      throw new Error(`RPC ${method} failed: HTTP ${response.status}`);
     }
+    const body = (await response.json()) as {
+      result?: unknown;
+      error?: { code: number; message: string };
+    };
+    if (body.error) {
+      throw new Error(
+        `RPC ${method} failed: ${body.error.code} ${body.error.message}`,
+      );
+    }
+    return body.result as T;
+  }
+
+  protected async readLedgerEntries(
+    keys: xdr.LedgerKey[],
+  ): Promise<{ latestLedger: number; byKey: Map<string, RawLedgerEntry> }> {
+    const result = await this.rpc<RawLedgerEntriesResult>('getLedgerEntries', {
+      keys: keys.map((k) => k.toXDR('base64')),
+    });
+    const byKey = new Map<string, RawLedgerEntry>();
+    for (const entry of result.entries ?? []) {
+      if (entry && typeof entry.key === 'string') {
+        byKey.set(entry.key, entry);
+      }
+    }
+    return { latestLedger: result.latestLedger, byKey };
+  }
+
+  private decodeLedgerEntry(entryB64: string): xdr.LedgerEntry {
+    return xdr.LedgerEntry.fromXDR(entryB64, 'base64');
+  }
+
+  // -------------------------------------------------------------------------
+  // Ledger key construction
+  // -------------------------------------------------------------------------
+
+  protected buildInstanceKey(contractId: string): xdr.LedgerKey {
     const contractIdBytes = StrKey.decodeContract(contractId);
     const scAddress = xdr.ScAddress.scAddressTypeContract(
       xdr.Hash.fromXDR(Buffer.from(contractIdBytes)),
@@ -57,167 +165,454 @@ export class TTLGuardian {
     );
   }
 
-  async checkEntry(contractId: string, key?: LedgerKeyXdr): Promise<TtlCheckResult> {
-    const ledgerKey = this.buildLedgerKey(contractId, key);
-    const response = await this.server.getLedgerEntries(ledgerKey);
-    if (response.entries.length === 0) {
-      throw new Error(`No ledger entry found for contract ${contractId}${key ? ` key=${key}` : ' (instance)'}`);
-    }
-    const entry = response.entries[0];
-    const latestLedger = response.latestLedger;
-    const expirationLedger = entry.liveUntilLedgerSeq ?? 0;
-    const ttlLedgers = Math.max(0, expirationLedger - latestLedger);
-    const ttlEstimatedDays = ledgersToDays(ttlLedgers, this.ledgerCloseSeconds);
-    this.logger.log('check', { ttlLedgers, ttlEstimatedDays, expirationLedger, latestLedger }, contractId, key);
-    return { contractId, key, ttlLedgers, ttlEstimatedDays };
+  protected buildKeyFromXdr(key: LedgerKeyXdr): xdr.LedgerKey {
+    return xdr.LedgerKey.fromXDR(key, 'base64');
   }
 
-  async extendEntry(contractId: string, key: LedgerKeyXdr | undefined, extendToDays: number): Promise<TtlExtendResult> {
-    const extendToLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
-    const ledgerKey = this.buildLedgerKey(contractId, key);
+  protected buildCodeKey(wasmHash: Buffer): xdr.LedgerKey {
+    return xdr.LedgerKey.contractCode(
+      new xdr.LedgerKeyContractCode({ hash: xdr.Hash.fromXDR(wasmHash) }),
+    );
+  }
 
-    this.logger.log('extend_attempt', { extendToDays, extendToLedgers }, contractId, key);
+  protected buildAccountKey(publicKey: string): xdr.LedgerKey {
+    return xdr.LedgerKey.account(
+      new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(publicKey).xdrPublicKey() }),
+    );
+  }
 
-    try {
-      const keypair = Keypair.fromSecret(this.config.feePayerSecret);
-      const account = await this.server.getAccount(keypair.publicKey());
-
-      // extendTo is a relative ledger count (not an absolute sequence number).
-      // The footprint key must be in readOnly for extendFootprintTtl operations.
-      const sorobanData = new SorobanDataBuilder()
-        .setReadOnly([ledgerKey])
-        .build();
-
-      const tx = new TransactionBuilder(account, {
-        fee: '100',
-        networkPassphrase: this.config.networkPassphrase,
-      })
-        .addOperation(Operation.extendFootprintTtl({ extendTo: extendToLedgers }))
-        .setSorobanData(sorobanData)
-        .setNetworkPassphrase(this.config.networkPassphrase)
-        .setTimeout(30)
-        .build();
-
-      const preparedTx = await this.server.prepareTransaction(tx);
-      preparedTx.sign(keypair);
-
-      const checkBefore = await this.checkEntry(contractId, key);
-      const ttlBefore = checkBefore.ttlLedgers;
-
-      const sendResponse = await this.server.sendTransaction(preparedTx);
-      if (sendResponse.status === 'ERROR') {
-        throw new Error(`Transaction error: ${JSON.stringify(sendResponse.errorResult)}`);
-      }
-
-      const txHash = sendResponse.hash;
-      let confirmed = false;
-      for (let attempts = 0; attempts < 20; attempts++) {
-        await new Promise((r) => setTimeout(r, 1500));
-        try {
-          const getResponse = await this.server.getTransaction(txHash);
-          if (getResponse.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
-            confirmed = true;
-            break;
-          } else if (getResponse.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-            throw new Error(`Transaction failed on-chain: ${txHash}`);
-          }
-          // NOT_FOUND → still pending, keep polling
-        } catch (parseErr) {
-          const msg = (parseErr as Error).message ?? String(parseErr);
-          // The stellar-sdk v12 parser throws "Bad union switch" when reading back
-          // extendFootprintTtl/restoreFootprint transactions because it only handles
-          // invokeHostFunction result XDR. Treat this as a successful confirmation
-          // since the tx was already accepted (status was PENDING, not ERROR).
-          if (msg.includes('Bad union switch') || msg.includes('XDR Read Error')) {
-            confirmed = true;
-            break;
-          }
-          throw parseErr;
-        }
-      }
-
-      if (!confirmed) {
-        throw new Error(`Transaction did not confirm within timeout: ${txHash}`);
-      }
-
-      const checkResult = await this.checkEntry(contractId, key);
-      if (checkResult.ttlLedgers > ttlBefore) {
-        this.logger.log('extend_success', { txHash, newTtlLedgers: checkResult.ttlLedgers }, contractId, key);
-      } else {
-        this.logger.log('extend_failure', { txHash, reason: 'TTL did not increase', newTtlLedgers: checkResult.ttlLedgers, ttlBefore }, contractId, key);
-      }
-      return { contractId, key, txHash, newTtlLedgers: checkResult.ttlLedgers };
-    } catch (err) {
-      const message = (err as Error).message ?? String(err);
-      this.logger.log('extend_failure', { error: message }, contractId, key);
-      throw err;
-    }
+  protected buildArchivalConfigKey(): xdr.LedgerKey {
+    return xdr.LedgerKey.configSetting(
+      new xdr.LedgerKeyConfigSetting({
+        configSettingId: xdr.ConfigSettingId.configSettingStateArchival(),
+      }),
+    );
   }
 
   /**
-   * Check the fee-payer account balance.
-   * A balance below feePayerMinBalanceXlm is treated as its own distinct critical alert
-   * (separate from TTL-critical alerts), ensuring operators get a clear signal that
-   * the extension mechanism itself is at risk.
-   *
-   * Reads the native XLM balance from the account's ledger entry (AccountEntry.balance,
-   * denominated in stroops) via getLedgerEntries.
+   * Resolves the contract-code (wasm) ledger key for a contract by reading its
+   * instance entry and taking the wasm hash from the executable. The result is
+   * cached per contract.
+   */
+  protected async resolveCodeKey(contractId: string): Promise<xdr.LedgerKey> {
+    const cached = this.codeKeyCache.get(contractId);
+    if (cached) return cached;
+
+    const instanceKey = this.buildInstanceKey(contractId);
+    const { byKey } = await this.readLedgerEntries([instanceKey]);
+    const raw = byKey.get(instanceKey.toXDR('base64'));
+    if (!raw || raw.xdr === undefined) {
+      throw new Error(archivalErrorMessage(contractId, 'instance'));
+    }
+    const entry = this.decodeLedgerEntry(raw.xdr);
+    const data = entry.data();
+    if (data.switch().name !== 'contractData') {
+      throw new Error(`Contract instance entry for ${contractId} is not contractData`);
+    }
+    const val = data.contractData().val();
+    if (val.switch().name !== 'scvContractInstance') {
+      throw new Error(`Contract instance entry for ${contractId} has no contract instance value`);
+    }
+    const executable = val.instance().executable();
+    if (executable.switch().name !== 'contractExecutableWasm') {
+      throw new Error(
+        `Contract ${contractId} is not wasm-backed (executable=${executable.switch().name}); no code entry to watch.`,
+      );
+    }
+    const key = this.buildCodeKey(Buffer.from(executable.wasmHash()));
+    this.codeKeyCache.set(contractId, key);
+    return key;
+  }
+
+  protected async targetKey(target: WatchTarget): Promise<xdr.LedgerKey> {
+    if (target.kind === 'key' && target.key !== undefined) {
+      return this.buildKeyFromXdr(target.key);
+    }
+    if (target.kind === 'code') {
+      return this.resolveCodeKey(target.contractId);
+    }
+    return this.buildInstanceKey(target.contractId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Checks
+  // -------------------------------------------------------------------------
+
+  async checkTarget(target: WatchTarget): Promise<TtlCheckResult> {
+    const key = await this.targetKey(target);
+    const { latestLedger, byKey } = await this.readLedgerEntries([key]);
+    const raw = byKey.get(key.toXDR('base64'));
+    if (!raw) {
+      throw new Error(archivalErrorMessage(target.contractId, target.kind));
+    }
+    const expirationLedger = raw.liveUntilLedgerSeq ?? 0;
+    const ttlLedgers = Math.max(0, expirationLedger - latestLedger);
+    const ttlEstimatedDays = ledgersToDays(ttlLedgers, this.ledgerCloseSeconds);
+    this.logger.log(
+      'check',
+      { kind: target.kind, ttlLedgers, ttlEstimatedDays, expirationLedger, latestLedger },
+      target.contractId,
+      target.key,
+    );
+    return { contractId: target.contractId, kind: target.kind, key: target.key, ttlLedgers, ttlEstimatedDays };
+  }
+
+  async checkEntry(contractId: string, key?: LedgerKeyXdr): Promise<TtlCheckResult> {
+    const target: WatchTarget = key === undefined
+      ? { contractId, kind: 'instance' }
+      : { contractId, kind: 'key', key };
+    return this.checkTarget(target);
+  }
+
+  /** Checks the contract code (wasm) entry TTL for a contract. */
+  async checkCode(contractId: string): Promise<TtlCheckResult> {
+    return this.checkTarget({ contractId, kind: 'code' });
+  }
+
+  // -------------------------------------------------------------------------
+  // Network maximum TTL
+  // -------------------------------------------------------------------------
+
+  /**
+   * Reads the network's state-archival configuration (the
+   * contractStateArchival config setting) and returns its maxEntryTtl in
+   * ledgers. Cached after the first read.
+   */
+  protected async readMaxEntryTtl(): Promise<number> {
+    if (this.maxEntryTtlLedgers !== null) return this.maxEntryTtlLedgers;
+    const key = this.buildArchivalConfigKey();
+    const { byKey } = await this.readLedgerEntries([key]);
+    const raw = byKey.get(key.toXDR('base64'));
+    if (!raw || raw.xdr === undefined) {
+      throw new Error('Could not read the network contractStateArchival configuration setting.');
+    }
+    const entry = this.decodeLedgerEntry(raw.xdr);
+    const data = entry.data();
+    if (data.switch().name !== 'configSetting') {
+      throw new Error('The contractStateArchival ledger entry is not a configSetting entry.');
+    }
+    const settings = data.configSetting().stateArchivalSettings();
+    const maxTtl = Number(settings.maxEntryTtl());
+    if (!Number.isFinite(maxTtl) || maxTtl <= 0) {
+      throw new Error(`The network reported an unusable maxEntryTtl: ${settings.maxEntryTtl()}`);
+    }
+    this.maxEntryTtlLedgers = maxTtl;
+    return maxTtl;
+  }
+
+  /**
+   * Rejects configurations whose extendToDays converts to more ledgers than the
+   * network's maxEntryTtl, before any fee is spent. The error names the
+   * contract, the requested ledger count and the network maximum.
+   */
+  protected async validateMaxTtl(): Promise<number> {
+    if (this.skipMaxTtlValidation) {
+      try {
+        return await this.readMaxEntryTtl();
+      } catch {
+        return 0; // bypass mode: report 0 = unknown rather than failing the run
+      }
+    }
+    const maxTtl = await this.readMaxEntryTtl();
+    const problems: string[] = [];
+    for (const entry of this.config.entries) {
+      const ledgers = daysToLedgers(entry.extendToDays, this.ledgerCloseSeconds);
+      if (ledgers > maxTtl) {
+        problems.push(
+          `${entry.contractId}: extendToDays=${entry.extendToDays} converts to ${ledgers} ledgers, above the network maxEntryTtl of ${maxTtl} ledgers`,
+        );
+      }
+    }
+    if (problems.length > 0) {
+      throw new Error(
+        `extendToDays exceeds the network maximum entry TTL (maxEntryTtl=${maxTtl} ledgers):\n  - ${problems.join('\n  - ')}`,
+      );
+    }
+    return maxTtl;
+  }
+
+  // -------------------------------------------------------------------------
+  // Fee payer
+  // -------------------------------------------------------------------------
+
+  private getFeePayerSecret(): string {
+    const envSecret = process.env[FEE_PAYER_SECRET_ENV_VAR];
+    if (envSecret !== undefined && envSecret.length > 0) return envSecret;
+    const fileSecret = this.config.feePayerSecret;
+    if (fileSecret !== undefined) return fileSecret;
+    throw new Error(
+      `No fee-payer secret available: set feePayerSecret in the config file or the ${FEE_PAYER_SECRET_ENV_VAR} environment variable.`,
+    );
+  }
+
+  /**
+   * Reads the fee-payer's native balance from its account ledger entry.
+   * A balance below feePayerMinBalanceXlm is its own critical alert.
    */
   private async checkFeePayerStatus(): Promise<FeePayerStatus> {
     try {
-      const keypair = Keypair.fromSecret(this.config.feePayerSecret);
-      const publicKey = keypair.publicKey();
-      const accountKey = xdr.LedgerKey.account(
-        new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(publicKey).xdrPublicKey() }),
-      );
-      const response = await this.server.getLedgerEntries(accountKey);
-      if (response.entries.length === 0) {
+      const keypair = Keypair.fromSecret(this.getFeePayerSecret());
+      const accountKey = this.buildAccountKey(keypair.publicKey());
+      const { byKey } = await this.readLedgerEntries([accountKey]);
+      const raw = byKey.get(accountKey.toXDR('base64'));
+      if (!raw || raw.xdr === undefined) {
         return { balanceXlm: 0, isCritical: true };
       }
-      // balance is in stroops (1 XLM = 10_000_000 stroops)
-      const balanceStroops = response.entries[0].val.account().balance();
-      const balanceXlm = Number(balanceStroops) / 10_000_000;
-      const isCritical = balanceXlm < this.config.feePayerMinBalanceXlm;
-      return { balanceXlm, isCritical };
+      const entry = this.decodeLedgerEntry(raw.xdr);
+      const data = entry.data();
+      if (data.switch().name !== 'account') {
+        return { balanceXlm: 0, isCritical: true };
+      }
+      const balanceStroops = Number(data.account().balance());
+      const balanceXlm = balanceStroops / 10_000_000;
+      return { balanceXlm, isCritical: balanceXlm < this.config.feePayerMinBalanceXlm };
     } catch {
-      // If we can't check (e.g. account not funded), treat as critical
+      // If the balance cannot be read (unfunded account, RPC failure), treat as critical.
       return { balanceXlm: 0, isCritical: true };
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Extensions
+  // -------------------------------------------------------------------------
+
   /**
-   * Run one full check cycle:
-   * 1. Check every configured entry.
-   * 2. Extend entries at or below their warn threshold (skip if already above threshold).
-   * 3. Fire critical alerts where applicable.
-   * 4. Check fee-payer balance and fire critical alert if low.
-   * 5. Return a structured GuardianReport.
-   *
-   * A single failing entry never halts processing of the rest of the watch list.
+   * Extends several targets of one contract with a single extendFootprintTtl
+   * transaction whose read-only footprint carries every target's ledger key.
+   * Per-target results report whether that target's TTL actually increased;
+   * transport or on-chain failures throw.
+   */
+  async extendTargets(
+    contractId: string,
+    targets: WatchTarget[],
+    extendToDays: number,
+  ): Promise<TtlExtendResult[]> {
+    const extendToLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
+    const keys = await Promise.all(targets.map((t) => this.targetKey(t)));
+
+    for (let i = 0; i < targets.length; i++) {
+      this.logger.log(
+        'extend_attempt',
+        { kind: targets[i].kind, extendToDays, extendToLedgers },
+        contractId,
+        targets[i].key,
+      );
+    }
+
+    try {
+      const keypair = Keypair.fromSecret(this.getFeePayerSecret());
+      const accountRaw = await this.rpc<RawGetAccountResult>('getAccount', {
+        address: keypair.publicKey(),
+      });
+      const account = new Account(keypair.publicKey(), String(accountRaw.sequence));
+
+      const sorobanData = new SorobanDataBuilder().setReadOnly(keys).build();
+
+      const buildTx = (fee: string, data: xdr.SorobanTransactionData) =>
+        new TransactionBuilder(account, {
+          fee,
+          networkPassphrase: this.config.networkPassphrase,
+        })
+          .addOperation(Operation.extendFootprintTtl({ extendTo: extendToLedgers }))
+          .setSorobanData(data)
+          .setNetworkPassphrase(this.config.networkPassphrase)
+          .setTimeout(30)
+          .build();
+
+      // extendTo is a relative ledger count; footprint keys are read-only.
+      const unsignedTx = buildTx('100', sorobanData);
+      const unsignedXdr = unsignedTx.toXDR();
+
+      const simulated = await this.rpc<RawSimulateResult>('simulateTransaction', {
+        transaction: unsignedXdr,
+      });
+      let finalData = sorobanData;
+      let fee = '100';
+      if (simulated.sorobanData !== undefined) {
+        const merged = new SorobanDataBuilder(simulated.sorobanData);
+        const footprint = merged.build().resources().footprint();
+        const unionKeys = [...footprint.readOnly(), ...keys];
+        const seen = new Set<string>();
+        const deduped = unionKeys.filter((k) => {
+          const b64 = k.toXDR('base64');
+          if (seen.has(b64)) return false;
+          seen.add(b64);
+          return true;
+        });
+        merged.setReadOnly(deduped);
+        finalData = merged.build();
+      }
+      if (simulated.minResourceFee !== undefined) {
+        fee = String(Math.max(100, Number(simulated.minResourceFee) + 100));
+      }
+
+      const finalTx = buildTx(fee, finalData);
+      finalTx.sign(keypair);
+      const signedXdr = finalTx.toXDR();
+      this.onSubmit?.(unsignedXdr, signedXdr);
+
+      // Pre-transaction TTL per target (the guard the report is judged by).
+      const before = await Promise.all(
+        targets.map((t) => this.checkTarget(t).then((r) => r.ttlLedgers)),
+      );
+
+      const txHash = await this.submit(signedXdr);
+      await this.confirm(txHash);
+
+      const results: TtlExtendResult[] = [];
+      for (let i = 0; i < targets.length; i++) {
+        const after = await this.checkTarget(targets[i]);
+        const ttlIncreased = after.ttlLedgers > before[i];
+        this.logger.log(
+          ttlIncreased ? 'extend_success' : 'extend_failure',
+          ttlIncreased
+            ? { kind: targets[i].kind, txHash, newTtlLedgers: after.ttlLedgers }
+            : {
+                kind: targets[i].kind,
+                txHash,
+                reason: 'TTL did not increase',
+                ttlBefore: before[i],
+                newTtlLedgers: after.ttlLedgers,
+              },
+          contractId,
+          targets[i].key,
+        );
+        results.push({
+          contractId,
+          kind: targets[i].kind,
+          key: targets[i].key,
+          txHash,
+          newTtlLedgers: after.ttlLedgers,
+          ttlIncreased,
+        });
+      }
+      return results;
+    } catch (err) {
+      const message = (err as Error).message ?? String(err);
+      for (const target of targets) {
+        this.logger.log(
+          'extend_failure',
+          { kind: target.kind, error: message },
+          contractId,
+          target.key,
+        );
+      }
+      throw err;
+    }
+  }
+
+  /** Sends a transaction, retrying transient TRY_AGAIN_LATER responses. */
+  private async submit(signedXdr: string): Promise<string> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const response = await this.rpc<RawSendTransactionResult>('sendTransaction', {
+        transaction: signedXdr,
+      });
+      if (response.status === 'ERROR') {
+        const detail = response.errorResultXdr
+          ? decodeResultCodes(response.errorResultXdr)
+          : 'no error result returned';
+        throw new Error(`Transaction submission error: ${detail}`);
+      }
+      if (response.status === 'PENDING' || response.status === 'DUPLICATE') {
+        if (response.hash) return response.hash;
+        throw new Error('RPC accepted the transaction but returned no hash.');
+      }
+      if (response.status === 'TRY_AGAIN_LATER') {
+        await delay(this.pollDelayMs);
+        continue;
+      }
+      throw new Error(`Unknown sendTransaction status: ${response.status}`);
+    }
+    throw new Error('Transaction submission kept being deferred (TRY_AGAIN_LATER).');
+  }
+
+  /**
+   * Confirms a transaction with raw getTransaction requests: SUCCESS is
+   * confirmation, FAILED is a failure whose decoded result code lands in the
+   * thrown error, NOT_FOUND means still pending until the attempt budget runs
+   * out. There is no SDK transaction parsing and no error-message matching.
+   */
+  private async confirm(txHash: string): Promise<void> {
+    for (let attempt = 0; attempt < this.pollAttempts; attempt++) {
+      const response = await this.rpc<RawGetTransactionResult>('getTransaction', { hash: txHash });
+      if (response.status === 'SUCCESS') return;
+      if (response.status === 'FAILED') {
+        const detail = response.resultXdr
+          ? decodeResultCodes(response.resultXdr)
+          : 'no result XDR returned';
+        throw new Error(`Transaction failed on-chain (${txHash}): ${detail}`);
+      }
+      if (response.status !== 'NOT_FOUND') {
+        throw new Error(`Unknown getTransaction status '${response.status}' for ${txHash}.`);
+      }
+      await delay(this.pollDelayMs);
+    }
+    throw new Error(`Transaction did not confirm within timeout (${txHash}).`);
+  }
+
+  /** Extends a single entry (instance or explicit storage key). Throws when the
+   *  transaction fails or the TTL did not actually increase. */
+  async extendEntry(
+    contractId: string,
+    key: LedgerKeyXdr | undefined,
+    extendToDays: number,
+  ): Promise<TtlExtendResult> {
+    const target: WatchTarget = key === undefined
+      ? { contractId, kind: 'instance' }
+      : { contractId, kind: 'key', key };
+    const [result] = await this.extendTargets(contractId, [target], extendToDays);
+    if (!result.ttlIncreased) {
+      throw new Error(
+        `Extension did not increase TTL for ${contractId} (${target.kind}): before-extension TTL stayed at ${result.newTtlLedgers} ledgers (tx ${result.txHash}).`,
+      );
+    }
+    return result;
+  }
+
+  /** Extends the contract code (wasm) entry alone. */
+  async extendCode(contractId: string, extendToDays: number): Promise<TtlExtendResult> {
+    const [result] = await this.extendTargets(
+      contractId,
+      [{ contractId, kind: 'code' }],
+      extendToDays,
+    );
+    if (!result.ttlIncreased) {
+      throw new Error(
+        `Extension did not increase TTL for the code entry of ${contractId}: TTL stayed at ${result.newTtlLedgers} ledgers (tx ${result.txHash}).`,
+      );
+    }
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Runs
+  // -------------------------------------------------------------------------
+
+  /**
+   * Runs one full cycle: validate the configured extendToDays against the
+   * network maxEntryTtl, check every target of every entry, extend everything
+   * that needs it (grouped per contract into single transactions), fire
+   * critical alerts, check the fee-payer balance, and return the report.
    */
   async runOnce(): Promise<GuardianReport> {
     const timestamp = new Date().toISOString();
+    const networkMaxEntryTtlLedgers = await this.validateMaxTtl();
     const entryReports: EntryReport[] = [];
 
     for (const watchEntry of this.config.entries) {
-      // Check instance (always)
-      const instanceReport = await this.processEntry(watchEntry, undefined);
-      entryReports.push(instanceReport);
-
-      // Check each additional storage key
-      if (watchEntry.keys && watchEntry.keys.length > 0) {
-        for (const key of watchEntry.keys) {
-          const keyReport = await this.processEntry(watchEntry, key);
-          entryReports.push(keyReport);
-        }
+      const targets: WatchTarget[] = [{ contractId: watchEntry.contractId, kind: 'instance' }];
+      if (this.config.watchCode) {
+        targets.push({ contractId: watchEntry.contractId, kind: 'code' });
       }
+      for (const key of watchEntry.keys ?? []) {
+        targets.push({ contractId: watchEntry.contractId, kind: 'key', key });
+      }
+      entryReports.push(...(await this.processEntry(watchEntry, targets)));
     }
 
-    // Check fee-payer status
     const feePayer = await this.checkFeePayerStatus();
     if (feePayer.isCritical) {
       this.logger.log('fee_payer_critical', { balanceXlm: feePayer.balanceXlm });
-      // Notifier errors must never halt the run — catch and log them.
       try {
         await this.notifier.onFeePayerCritical(feePayer);
       } catch (notifierErr) {
@@ -232,6 +627,7 @@ export class TTLGuardian {
       timestamp,
       entries: entryReports,
       feePayer,
+      ...(networkMaxEntryTtlLedgers > 0 ? { networkMaxEntryTtlLedgers } : {}),
       checkedCount: entryReports.length,
       extendedCount: entryReports.filter((r) => r.status === 'extended').length,
       criticalCount: entryReports.filter((r) => r.status === 'critical').length,
@@ -246,7 +642,6 @@ export class TTLGuardian {
     });
 
     if (this.notifier.onRunComplete) {
-      // Notifier errors must never halt the run — catch and log them.
       try {
         await this.notifier.onRunComplete(report);
       } catch (notifierErr) {
@@ -261,90 +656,211 @@ export class TTLGuardian {
   }
 
   /**
-   * Process a single entry: check TTL, decide action, execute, return report.
-   * Errors are isolated — this method never throws.
+   * Checks every target of one configured entry and extends the ones that need
+   * it, grouping all of that contract's pending targets into a single
+   * transaction. Never throws; failures become status='error' reports.
    */
-  private async processEntry(watchEntry: WatchEntry, key: LedgerKeyXdr | undefined): Promise<EntryReport> {
+  private async processEntry(
+    watchEntry: WatchEntry,
+    targets: WatchTarget[],
+  ): Promise<EntryReport[]> {
     const { contractId, warnThresholdDays, criticalThresholdDays, extendToDays } = watchEntry;
-    try {
-      const checkResult = await this.checkEntry(contractId, key);
-      const { ttlLedgers, ttlEstimatedDays } = checkResult;
+    const warnLedgers = daysToLedgers(warnThresholdDays, this.ledgerCloseSeconds);
+    const criticalLedgers = daysToLedgers(criticalThresholdDays, this.ledgerCloseSeconds);
 
-      // Convert thresholds to ledgers using current avg close time
-      const warnLedgers = daysToLedgers(warnThresholdDays, this.ledgerCloseSeconds);
-      const criticalLedgers = daysToLedgers(criticalThresholdDays, this.ledgerCloseSeconds);
+    const checks = new Map<WatchTarget, TtlCheckResult>();
+    const failures: { target: WatchTarget; message: string }[] = [];
 
-      if (ttlLedgers <= criticalLedgers) {
-        // Critical: fire alert (but still try to extend)
-        const criticalReport: EntryReport = {
+    for (const target of targets) {
+      try {
+        checks.set(target, await this.checkTarget(target));
+      } catch (err) {
+        failures.push({ target, message: (err as Error).message ?? String(err) });
+      }
+    }
+
+    const needExtension: WatchTarget[] = [];
+    const reports: EntryReport[] = [];
+    const drafts: { target: WatchTarget; status: 'ok' | 'critical' | 'pending-extension'; base: Omit<EntryReport, 'status'> }[] = [];
+
+    for (const target of targets) {
+      const check = checks.get(target);
+      if (!check) {
+        const failure = failures.find((f) => f.target === target);
+        reports.push(errorReport(target, failure ? failure.message : 'check failed'));
+        continue;
+      }
+      const base = {
+        contractId,
+        kind: target.kind,
+        key: target.key,
+        ttlLedgers: check.ttlLedgers,
+        ttlEstimatedDays: check.ttlEstimatedDays,
+      };
+      if (check.ttlLedgers <= criticalLedgers) {
+        this.logger.log(
+          'critical_alert',
+          { kind: target.kind, ttlLedgers: check.ttlLedgers, ttlEstimatedDays: check.ttlEstimatedDays, criticalThresholdDays },
           contractId,
-          key,
-          status: 'critical',
-          ttlLedgers,
-          ttlEstimatedDays,
-        };
-        this.logger.log('critical_alert', { ttlLedgers, ttlEstimatedDays, criticalThresholdDays }, contractId, key);
-        // Notifier errors must never halt processing of other entries.
+          target.key,
+        );
         try {
-          await this.notifier.onCritical(criticalReport);
+          await this.notifier.onCritical({ ...base, status: 'critical' });
         } catch (notifierErr) {
           this.logger.log('critical_alert', {
             notifierError: (notifierErr as Error).message ?? String(notifierErr),
             hook: 'onCritical',
-          }, contractId, key);
+          }, contractId, target.key);
         }
-        // Attempt extension even at critical level
-        try {
-          const ext = await this.extendEntry(contractId, key, extendToDays);
-          return { ...criticalReport, status: 'critical', extension: ext };
-        } catch {
-          return criticalReport;
-        }
-      } else if (ttlLedgers <= warnLedgers) {
-        // Warn: auto-extend
-        try {
-          const ext = await this.extendEntry(contractId, key, extendToDays);
-          return { contractId, key, status: 'extended', ttlLedgers, ttlEstimatedDays, extension: ext };
-        } catch (extErr) {
-          return { contractId, key, status: 'error', ttlLedgers, ttlEstimatedDays, error: (extErr as Error).message };
-        }
+        drafts.push({ target, status: 'critical', base });
+        needExtension.push(target);
+      } else if (check.ttlLedgers <= warnLedgers) {
+        drafts.push({ target, status: 'pending-extension', base });
+        needExtension.push(target);
       } else {
-        // TTL is above warn threshold — skip extension (avoid wasted fee spend)
-        return { contractId, key, status: 'ok', ttlLedgers, ttlEstimatedDays };
+        drafts.push({ target, status: 'ok', base });
       }
-    } catch (err) {
-      const message = (err as Error).message ?? String(err);
-      return { contractId, key, status: 'error', ttlLedgers: 0, ttlEstimatedDays: 0, error: message };
     }
+
+    const resultsByTarget = new Map<string, TtlExtendResult>();
+    let extensionError: string | null = null;
+    if (needExtension.length > 0) {
+      try {
+        for (const result of await this.extendTargets(contractId, needExtension, extendToDays)) {
+          resultsByTarget.set(targetKeyOf(result), result);
+        }
+      } catch (err) {
+        extensionError = (err as Error).message ?? String(err);
+      }
+    }
+
+    for (const draft of drafts) {
+      const result = resultsByTarget.get(targetKeyOf(draft.target));
+      if (draft.status !== 'pending-extension' && draft.status !== 'critical') {
+        reports.push({ ...draft.base, status: 'ok' });
+        continue;
+      }
+      if (extensionError !== null) {
+        reports.push({ ...draft.base, status: 'error', error: extensionError });
+        continue;
+      }
+      if (result === undefined) {
+        reports.push({ ...draft.base, status: draft.status === 'critical' ? 'critical' : 'extended' });
+        continue;
+      }
+      if (result.ttlIncreased) {
+        reports.push({
+          ...draft.base,
+          status: draft.status === 'critical' ? 'critical' : 'extended',
+          extension: result,
+        });
+      } else {
+        reports.push({
+          ...draft.base,
+          status: 'error',
+          error: `extension did not increase TTL (${result.kind}: TTL stayed at ${result.newTtlLedgers} ledgers, tx ${result.txHash})`,
+        });
+      }
+    }
+
+    return reports;
   }
 
+  // -------------------------------------------------------------------------
+  // Long-running mode
+  // -------------------------------------------------------------------------
+
   /**
-   * Start continuous monitoring at the given interval.
-   * Runs runOnce() immediately, then every intervalMinutes.
+   * Starts continuous monitoring: one run immediately, then one every
+   * intervalMinutes. A tick that lands while a run is still in progress is
+   * skipped and logged (`run_skipped`), never overlapped.
    */
   start(intervalMinutes: number): void {
     if (this.intervalHandle !== null) {
       throw new Error('Guardian is already running. Call stop() first.');
     }
-    // Run immediately
-    void this.runOnce().catch((err: Error) => {
-      console.error('[TTLGuardian] runOnce error:', err.message);
-    });
-    // Then on interval
+    this.launchRun();
     this.intervalHandle = setInterval(() => {
-      void this.runOnce().catch((err: Error) => {
-        console.error('[TTLGuardian] runOnce error:', err.message);
-      });
+      if (this.runInProgress) {
+        this.logger.log('run_skipped', { reason: 'previous run still in progress' });
+        return;
+      }
+      this.launchRun();
     }, intervalMinutes * 60 * 1000);
   }
 
-  /**
-   * Stop the continuous monitoring interval.
-   */
+  private launchRun(): void {
+    this.runInProgress = true;
+    void this.runOnce()
+      .catch((err: Error) => {
+        console.error('[TTLGuardian] runOnce error:', err.message);
+      })
+      .finally(() => {
+        this.runInProgress = false;
+      });
+  }
+
+  /** Stops the continuous monitoring interval. */
   stop(): void {
     if (this.intervalHandle !== null) {
       clearInterval(this.intervalHandle);
       this.intervalHandle = null;
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function targetKeyOf(target: { kind: EntryKind; key?: LedgerKeyXdr; contractId: string }): string {
+  return `${target.contractId}|${target.kind}|${target.key ?? ''}`;
+}
+
+function errorReport(target: WatchTarget, message: string): EntryReport {
+  return {
+    contractId: target.contractId,
+    kind: target.kind,
+    key: target.key,
+    status: 'error',
+    ttlLedgers: 0,
+    ttlEstimatedDays: 0,
+    error: message,
+  };
+}
+
+function archivalErrorMessage(contractId: string, kind: EntryKind): string {
+  const target = kind === 'key' ? 'a configured storage key' : `the contract ${kind} entry`;
+  return (
+    `No live ledger entry was returned for ${target} of ${contractId}. ` +
+    'The guardian cannot tell an entry that never existed from one whose TTL expired and was archived: ' +
+    'the RPC returns no entry in both cases. If the entry expired, restoring it is a manual, on-chain ' +
+    'recovery path (a restoreFootprint transaction, e.g. via the Stellar CLI) that this tool does not perform.'
+  );
+}
+
+/** Decodes a base64 TransactionResult XDR into the result codes it carries. */
+function decodeResultCodes(resultXdr: string): string {
+  try {
+    const result = xdr.TransactionResult.fromXDR(resultXdr, 'base64');
+    const switchName = result.result().switch().name;
+    const inner = result.result();
+    const codes: string[] = [];
+    try {
+      const ops = (inner as unknown as { results?: () => unknown[] }).results?.() ?? [];
+      for (const op of ops) {
+        codes.push(String((op as { switch?: () => { name: string } }).switch?.()?.name ?? ''));
+      }
+    } catch {
+      // inner results unavailable for this result arm
+    }
+    const fee = String(result.feeCharged());
+    return `result=${switchName}${codes.length > 0 ? ` ops=[${codes.join(', ')}]` : ''} feeCharged=${fee}`;
+  } catch {
+    return `undecodable result XDR (${String(resultXdr).slice(0, 32)}…)`;
   }
 }

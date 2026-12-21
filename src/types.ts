@@ -10,25 +10,39 @@ import { z } from 'zod';
 
 import { FALLBACK_CLOSE_SECONDS } from './ledger';
 
+/** Environment variable that overrides the config-file fee-payer secret. */
+export const FEE_PAYER_SECRET_ENV_VAR = 'TTL_GUARDIAN_FEE_PAYER_SECRET';
+
 // ---------------------------------------------------------------------------
 // Config schema (validated with zod at startup)
 // ---------------------------------------------------------------------------
 
 /**
- * A single ledger key in XDR base64 format identifying a specific persistent
- * storage entry to watch. Omitting `keys` on a WatchEntry means "watch the
- * contract instance TTL only."
+ * A ledger key in base64 XDR identifying a specific storage entry to watch.
  */
 export type LedgerKeyXdr = string;
 
 /**
- * Configuration for a single watched contract or storage entry.
+ * Which kind of ledger entry a check or extension targets.
  *
- * - warnThresholdDays: auto-extend when TTL drops to this many days or fewer.
- * - criticalThresholdDays: fire a critical alert when TTL drops to this many days or fewer.
- *   Must be strictly less than warnThresholdDays.
- * - extendToDays: target TTL (in days from now) after a successful extension.
- * - keys: optional list of persistent storage keys to watch in addition to the instance.
+ * - instance: the contract instance entry (ContractDataEntry with the
+ *   scvLedgerKeyContractInstance key)
+ * - code: the contract code (wasm) entry — a contract needs both its instance
+ *   entry and its code entry to be live
+ * - key: an explicitly configured storage entry key
+ */
+export type EntryKind = 'instance' | 'code' | 'key';
+
+/** One watchable target resolved to a single ledger entry. */
+export interface WatchTarget {
+  contractId: string;
+  kind: EntryKind;
+  /** Base64 LedgerKey XDR; only set for kind === 'key'. */
+  key?: LedgerKeyXdr;
+}
+
+/**
+ * Configuration for a single watched contract or storage entry.
  */
 export const WatchEntrySchema = z.object({
   contractId: z.string().min(1),
@@ -38,10 +52,10 @@ export const WatchEntrySchema = z.object({
   extendToDays: z.number().positive(),
 }).refine(
   (e) => e.criticalThresholdDays < e.warnThresholdDays,
-  { message: 'criticalThresholdDays must be less than warnThresholdDays' }
+  { message: 'criticalThresholdDays must be less than warnThresholdDays' },
 ).refine(
   (e) => e.extendToDays > e.warnThresholdDays,
-  { message: 'extendToDays must be greater than warnThresholdDays' }
+  { message: 'extendToDays must be greater than warnThresholdDays' },
 );
 
 export type WatchEntry = z.infer<typeof WatchEntrySchema>;
@@ -49,29 +63,28 @@ export type WatchEntry = z.infer<typeof WatchEntrySchema>;
 /**
  * Top-level guardian configuration.
  *
- * Open question resolved: a fee-payer account running low on funds is treated
- * as its own distinct critical alert (separate from TTL-critical alerts) and
- * reported in GuardianReport.feePayer.
- *
- * Open question resolved: the guardian skips re-extending an entry whose
- * current TTL is already above its warnThreshold ("already past threshold,
- * skip" logic). This avoids wasted fee spend on redundant extensions.
- * There is no separate time-based minimum re-extension interval — the
- * ledger-count threshold check is the guard.
+ * The fee-payer secret may come from the config file or from the
+ * TTL_GUARDIAN_FEE_PAYER_SECRET environment variable; the environment value
+ * always wins over the file. `feePayerSecret` is therefore optional in the
+ * file, but loading fails when neither source provides it.
  */
 export const GuardianConfigSchema = z.object({
   /** Stellar RPC endpoint URL */
   rpcUrl: z.string().url(),
   /** Stellar network passphrase */
   networkPassphrase: z.string().min(1),
-  /** Stellar secret key for the fee-payer account */
-  feePayerSecret: z.string().min(1),
+  /** Stellar secret key for the fee-payer account. Optional when the
+   *  TTL_GUARDIAN_FEE_PAYER_SECRET environment variable is set. */
+  feePayerSecret: z.string().min(1).optional(),
   /** Minimum fee-payer XLM balance before a low-balance critical alert fires */
   feePayerMinBalanceXlm: z.number().positive().default(10),
   /** Ledger close time in seconds used to convert days ↔ ledgers.
    *  Defaults to 5 s (Stellar mainnet target). Override for testnet or custom networks.
    *  The value is never measured from the network. */
   ledgerCloseSeconds: z.number().positive().default(FALLBACK_CLOSE_SECONDS),
+  /** Also watch and extend the contract code (wasm) entry of each configured
+   *  contract, in addition to its instance entry. Defaults to true. */
+  watchCode: z.boolean().default(true),
   /** Entries to watch */
   entries: z.array(WatchEntrySchema).min(1),
   /** Path to the append-only log file */
@@ -87,7 +100,9 @@ export type GuardianConfig = z.infer<typeof GuardianConfigSchema>;
 /** Result of checking the current TTL for one entry. */
 export interface TtlCheckResult {
   contractId: string;
-  /** The ledger key XDR if this is a storage-key check; undefined for instance. */
+  /** Which ledger entry this result describes. */
+  kind: EntryKind;
+  /** The ledger key XDR if this is a storage-key check; undefined otherwise. */
   key: LedgerKeyXdr | undefined;
   /** Current TTL in ledgers remaining. */
   ttlLedgers: number;
@@ -98,11 +113,15 @@ export interface TtlCheckResult {
 /** Result of extending TTL for one entry. */
 export interface TtlExtendResult {
   contractId: string;
+  kind: EntryKind;
   key: LedgerKeyXdr | undefined;
-  /** Transaction hash of the extension transaction. */
+  /** Transaction hash of the extension transaction (shared when several
+   *  entries were extended by a single transaction). */
   txHash: string;
   /** New TTL in ledgers after extension. */
   newTtlLedgers: number;
+  /** Whether the post-transaction TTL is strictly greater than the pre-transaction TTL. */
+  ttlIncreased: boolean;
 }
 
 /** Status of one entry after a runOnce cycle. */
@@ -110,6 +129,7 @@ export type EntryStatus = 'ok' | 'extended' | 'critical' | 'error';
 
 export interface EntryReport {
   contractId: string;
+  kind: EntryKind;
   key: LedgerKeyXdr | undefined;
   status: EntryStatus;
   ttlLedgers: number;
@@ -134,6 +154,8 @@ export interface GuardianReport {
   timestamp: string;
   entries: EntryReport[];
   feePayer: FeePayerStatus;
+  /** The network's maximum entry TTL in ledgers, when it could be read. */
+  networkMaxEntryTtlLedgers?: number;
   /** Total count of entries checked. */
   checkedCount: number;
   /** Count of entries that were extended. */
@@ -155,6 +177,7 @@ export type LogEventType =
   | 'extend_failure'
   | 'critical_alert'
   | 'fee_payer_critical'
+  | 'run_skipped'
   | 'run_complete';
 
 export interface LogEntry {
@@ -163,4 +186,17 @@ export interface LogEntry {
   contractId?: string;
   key?: string;
   detail: Record<string, unknown>;
+}
+
+/** Optional constructor knobs: RPC transport injection, confirmation tuning,
+ *  instrumentation hooks for the live-proof script, and an explicit bypass of
+ *  the network maximum-TTL check (live proof only). */
+export interface GuardianOptions {
+  fetchImpl?: typeof fetch;
+  pollAttempts?: number;
+  pollDelayMs?: number;
+  skipMaxTtlValidation?: boolean;
+  /** Called with the unsigned and the signed base64 transaction envelope XDR
+   *  right before submission. Never receives the secret key. */
+  onSubmit?: (unsignedXdr: string, signedXdr: string) => void;
 }

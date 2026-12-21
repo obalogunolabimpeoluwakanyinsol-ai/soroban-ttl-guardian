@@ -6,7 +6,7 @@
  */
 
 import { TTLGuardian } from './guardian';
-import { GuardianConfig, LedgerKeyXdr, EntryReport, FeePayerStatus, GuardianReport, GuardianConfigSchema } from './types';
+import { GuardianConfig, LedgerKeyXdr, EntryReport, EntryKind, FeePayerStatus, GuardianReport, GuardianConfigSchema, TtlCheckResult, TtlExtendResult, WatchTarget } from './types';
 import { Notifier } from './notifier';
 import { ledgersToDays, daysToLedgers, FALLBACK_CLOSE_SECONDS } from './ledger';
 import * as fs from 'fs';
@@ -18,9 +18,10 @@ import * as fs from 'fs';
 const BASE_CONFIG: GuardianConfig = {
   rpcUrl: 'https://soroban-testnet.stellar.org',
   networkPassphrase: 'Test SDF Network ; September 2015',
-  feePayerSecret: 'SCZANGBA5AKIA7OYVBMJNW4WPSDC6SP3OXLBR3KHLGFN73AAFAO7FLC', // throwaway test key
+  feePayerSecret: 'SDPB7REPGYLLABHP2MF5BFKVARLA7V53VP4JX3KBODXDMP3T5KNRTY2B', // throwaway test key
   feePayerMinBalanceXlm: 10,
   ledgerCloseSeconds: FALLBACK_CLOSE_SECONDS,
+  watchCode: false, // tests in this file do not exercise code-entry watching
   entries: [
     {
       contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4',
@@ -73,24 +74,47 @@ class TestGuardian extends TTLGuardian {
     this.mockCheckError = err;
   }
 
-  override async checkEntry(contractId: string, key?: LedgerKeyXdr): Promise<{ contractId: string; key: LedgerKeyXdr | undefined; ttlLedgers: number; ttlEstimatedDays: number }> {
-    if (this.mockCheckError) throw this.mockCheckError;
-    const mapKey = `${contractId}:${key ?? '__instance__'}`;
-    const ttlLedgers = this.mockTtlLedgers.get(mapKey) ?? 100000;
-    const ttlEstimatedDays = ledgersToDays(ttlLedgers, this.ledgerCloseSeconds);
-    this.logger.log('check', { ttlLedgers, ttlEstimatedDays }, contractId, key);
-    return { contractId, key, ttlLedgers, ttlEstimatedDays };
+  override async validateMaxTtl(): Promise<number> {
+    return 0; // skip network validation in unit tests
   }
 
-  override async extendEntry(contractId: string, key: LedgerKeyXdr | undefined, extendToDays: number): Promise<{ contractId: string; key: LedgerKeyXdr | undefined; txHash: string; newTtlLedgers: number }> {
-    this.extendCalls.push({ contractId, key, extendToDays });
+  protected override async readLedgerEntries(
+    _keys: import('@stellar/stellar-sdk').xdr.LedgerKey[],
+  ): Promise<{ latestLedger: number; byKey: Map<string, { key: string; liveUntilLedgerSeq?: number; xdr?: string }> }> {
+    // Return an empty map — the fee-payer check treats the account as unfunded
+    // (isCritical: true). That is acceptable for the unit tests in this file
+    // which do not assert fee-payer balance behaviour.
+    return { latestLedger: 1_000_000, byKey: new Map() };
+  }
+
+  override async checkTarget(target: WatchTarget): Promise<TtlCheckResult> {
+    if (this.mockCheckError) throw this.mockCheckError;
+    const mapKey = `${target.contractId}:${target.key ?? '__instance__'}`;
+    const ttlLedgers = this.mockTtlLedgers.get(mapKey) ?? 100000;
+    const ttlEstimatedDays = ledgersToDays(ttlLedgers, this.ledgerCloseSeconds);
+    this.logger.log('check', { ttlLedgers, ttlEstimatedDays }, target.contractId, target.key);
+    return { contractId: target.contractId, kind: target.kind, key: target.key, ttlLedgers, ttlEstimatedDays };
+  }
+
+  override async extendTargets(
+    contractId: string,
+    targets: WatchTarget[],
+    extendToDays: number,
+  ): Promise<TtlExtendResult[]> {
+    for (const target of targets) {
+      this.extendCalls.push({ contractId, key: target.key, extendToDays });
+    }
     if (this.mockExtendError) {
-      this.logger.log('extend_failure', { error: this.mockExtendError.message }, contractId, key);
+      for (const target of targets) {
+        this.logger.log('extend_failure', { error: this.mockExtendError.message }, contractId, target.key);
+      }
       throw this.mockExtendError;
     }
     const newTtlLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
-    this.logger.log('extend_success', { txHash: 'mock-tx', newTtlLedgers }, contractId, key);
-    return { contractId, key, txHash: 'mock-tx-hash', newTtlLedgers };
+    return targets.map((target) => {
+      this.logger.log('extend_success', { txHash: 'mock-tx', newTtlLedgers }, contractId, target.key);
+      return { contractId, kind: target.kind, key: target.key, txHash: 'mock-tx-hash', newTtlLedgers, ttlIncreased: true };
+    });
   }
 }
 
@@ -685,9 +709,11 @@ describe('extendEntry regression — footprint is read-only and extendTo is rela
       contractId: string,
       key: LedgerKeyXdr | undefined,
       extendToDays: number,
-    ): Promise<{ contractId: string; key: LedgerKeyXdr | undefined; txHash: string; newTtlLedgers: number }> {
+    ): Promise<TtlExtendResult> {
       const extendToLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
-      const ledgerKey = this.buildLedgerKey(contractId, key);
+      const ledgerKey = key !== undefined
+        ? this.buildKeyFromXdr(key)
+        : this.buildInstanceKey(contractId);
 
       const keypair = StellarKeypair.fromSecret(TEST_SECRET);
       // Use a fake account so no network call is needed.
@@ -722,7 +748,7 @@ describe('extendEntry regression — footprint is read-only and extendTo is rela
       const opBody = innerTx.operations()[0].body();
       this.capturedExtendTo = opBody.extendFootprintTtlOp().extendTo();
 
-      return { contractId, key, txHash: 'regression-test-hash', newTtlLedgers: extendToLedgers };
+      return { contractId, kind: 'instance' as EntryKind, key, txHash: 'regression-test-hash', newTtlLedgers: extendToLedgers, ttlIncreased: true };
     }
   }
 
@@ -787,18 +813,18 @@ describe('extendEntry — extend_success vs extend_failure log based on TTL chan
     override async checkEntry(
       contractId: string,
       key?: LedgerKeyXdr,
-    ): Promise<{ contractId: string; key: LedgerKeyXdr | undefined; ttlLedgers: number; ttlEstimatedDays: number }> {
+    ): Promise<TtlCheckResult> {
       // First call = before extend, second call = after extend
       const ttlLedgers = this.callCount === 0 ? this.ttlBeforeExtend : this.ttlAfterExtend;
       this.callCount++;
-      return { contractId, key, ttlLedgers, ttlEstimatedDays: ledgersToDays(ttlLedgers, this.ledgerCloseSeconds) };
+      return { contractId, kind: 'instance', key, ttlLedgers, ttlEstimatedDays: ledgersToDays(ttlLedgers, this.ledgerCloseSeconds) };
     }
 
     override async extendEntry(
       contractId: string,
       key: LedgerKeyXdr | undefined,
       extendToDays: number,
-    ): Promise<{ contractId: string; key: LedgerKeyXdr | undefined; txHash: string; newTtlLedgers: number }> {
+    ): Promise<TtlExtendResult> {
       const extendToLedgers = daysToLedgers(extendToDays, this.ledgerCloseSeconds);
       const txHash = 'test-hash';
 
@@ -814,7 +840,7 @@ describe('extendEntry — extend_success vs extend_failure log based on TTL chan
         this.logger.log('extend_failure', { txHash, reason: 'TTL did not increase', newTtlLedgers, ttlBefore }, contractId, key);
       }
       void extendToLedgers;
-      return { contractId, key, txHash, newTtlLedgers };
+      return { contractId, kind: 'instance', key, txHash, newTtlLedgers, ttlIncreased: newTtlLedgers > ttlBefore };
     }
   }
 

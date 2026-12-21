@@ -22,13 +22,18 @@ You will receive acknowledgment within 48 hours. We aim for a fix and coordinate
 
 ## Sensitive data in config
 
-The guardian config file contains a `feePayerSecret` — a Stellar secret key. Protect it accordingly:
+The guardian uses a Stellar secret key to sign fee-payer transactions. Protect it accordingly:
 
 - Do not commit config files to version control (`config.json` is git-ignored)
-- Provide the secret through your own secret-management practice: for now the config
-  file is the only supported input, so keep its permissions strict (e.g. `chmod 600`)
-  and keep the file out of any shared or backed-up location you do not control
-- The fee-payer account should hold only enough XLM to cover extension fees, not your main operational funds
+- Provide the secret through the `TTL_GUARDIAN_FEE_PAYER_SECRET` environment variable,
+  which wins over the config-file value. Use your platform's secret manager
+  (e.g. Kubernetes Secrets, GitHub Actions secrets, Vault) to inject it at runtime
+  without putting it in a file on disk.
+- If you do put the secret in the config file, keep its permissions strict
+  (`chmod 600`) and keep the file out of any shared or backed-up location you do not
+  control.
+- The fee-payer account should hold only enough XLM to cover extension fees, not your
+  main operational funds
 
 ## Scope for security reports
 
