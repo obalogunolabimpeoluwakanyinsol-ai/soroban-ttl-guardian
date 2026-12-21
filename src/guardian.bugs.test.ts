@@ -22,6 +22,7 @@ import { TTLGuardian } from './guardian';
 import { loadConfig } from './config';
 import { GuardianConfig, GuardianReport, GuardianOptions } from './types';
 import { Notifier } from './notifier';
+import { encodeRawLedgerEntry } from './entrydecode';
 
 // Throwaway fixture keys are generated at run time so that no secret-shaped
 // string (an S-prefixed 56-character StrKey) is ever committed to the tree;
@@ -72,33 +73,30 @@ function instanceEntryB64(contractId: string): string {
     executable: xdr.ContractExecutable.contractExecutableWasm(xdr.Hash.fromXDR(Buffer.alloc(32, 7))),
     storage: null,
   });
-  const data = xdr.LedgerEntryData.contractData(
-    new xdr.ContractDataEntry(({
-      contract: scAddress,
-      key: xdr.ScVal.scvLedgerKeyContractInstance(),
-      durability: xdr.ContractDataDurability.persistent(),
-      val: xdr.ScVal.scvContractInstance(instance),
-      ext: voidExt(),
-    }) as unknown as never),
-  );
-  return ledgerEntryB64(data);
+  const payload = new xdr.ContractDataEntry(({
+    contract: scAddress,
+    key: xdr.ScVal.scvLedgerKeyContractInstance(),
+    durability: xdr.ContractDataDurability.persistent(),
+    val: xdr.ScVal.scvContractInstance(instance),
+    ext: voidExt(),
+  }) as unknown as never);
+  return encodeRawLedgerEntry('contractData', payload);
 }
 
 function accountEntryB64(publicKey: string): string {
-  const data = xdr.LedgerEntryData.account(
-    new xdr.AccountEntry(({
-      accountId: Keypair.fromPublicKey(publicKey).xdrPublicKey(),
-      balance: 100_000_000n,
-      seqNum: 0n,
-      numSubEntries: 0,
-      flags: 0,
-      homeDomain: '',
-      thresholds: Buffer.alloc(4),
-      signers: [],
-      ext: voidExt(),
-    }) as unknown as never),
-  );
-  return ledgerEntryB64(data);
+  const AccountEntryExtCtor = xdr.AccountEntryExt as unknown as new (arm: number) => never;
+  const payload = new xdr.AccountEntry(({
+    accountId: Keypair.fromPublicKey(publicKey).xdrPublicKey(),
+    balance: 100_000_000n,
+    seqNum: 0n,
+    numSubEntries: 0,
+    flags: 0,
+    homeDomain: '',
+    thresholds: Buffer.alloc(4),
+    signers: [],
+    ext: new AccountEntryExtCtor(0),
+  }) as unknown as never);
+  return encodeRawLedgerEntry('account', payload);
 }
 
 function archivalEntryB64(maxEntryTtl: number): string {
@@ -114,10 +112,14 @@ function archivalEntryB64(maxEntryTtl: number): string {
     evictionScanSize: 1,
     startingEvictionScanLevel: 1,
   }) as unknown as never);
-  const data = xdr.LedgerEntryData.configSetting(
-    xdr.ConfigSettingEntry.configSettingStateArchival(settings),
-  );
-  return ledgerEntryB64(data);
+  // Encode in the raw RPC wire format: arm disc + config-setting union disc + struct + ext.
+  const archivalIdValue = (xdr.ConfigSettingId.configSettingStateArchival() as unknown as { value: number }).value;
+  const disc2 = Buffer.alloc(4);
+  disc2.writeUInt32BE(archivalIdValue, 0);
+  const settingsBytes = settings.toXDR() as unknown as Buffer;
+  return encodeRawLedgerEntry('configSetting', {
+    toXDR: (): string => Buffer.concat([disc2, settingsBytes]).toString('base64'),
+  });
 }
 
 /** The generated void/0 ext classes need a 0 argument at runtime but are typed
@@ -125,20 +127,6 @@ function archivalEntryB64(maxEntryTtl: number): string {
 function voidExt(): never {
   const Ctor = xdr.ExtensionPoint as unknown as new (arm: number) => never;
   return new Ctor(0);
-}
-
-function ledgerEntryExt(): never {
-  const Ctor = xdr.LedgerEntryExt as unknown as new (arm: number) => never;
-  return new Ctor(0);
-}
-
-function ledgerEntryB64(data: xdr.LedgerEntryData): string {
-  const entry = new xdr.LedgerEntry({
-    lastModifiedLedgerSeq: 1,
-    data,
-    ext: ledgerEntryExt(),
-  });
-  return entry.toXDR('base64');
 }
 
 function failedResultXdr(): string {
@@ -218,8 +206,6 @@ class FakeRpc {
         });
         return { entries, latestLedger: LATEST_LEDGER };
       }
-      case 'getAccount':
-        return { id: String(params.address), sequence: '100' };
       case 'simulateTransaction': {
         // Echo the read-only footprint of the transaction being simulated.
         const envelope = xdr.TransactionEnvelope.fromXDR(String(params.transaction), 'base64');
@@ -371,7 +357,7 @@ describe('B5: missing or archived entry error message', () => {
     );
   });
 
-  test('the message also states what the guardian cannot distinguish', async () => {
+  test('the message states exactly what was observed and what was not', async () => {
     const { guardian } = guardianWith({ emptyLedgerResponse: true });
     let message = '';
     try {
@@ -379,7 +365,8 @@ describe('B5: missing or archived entry error message', () => {
     } catch (err) {
       message = (err as Error).message;
     }
-    expect(message).toContain('cannot tell');
+    expect(message).toContain('empty entries array');
+    expect(message).toContain('has not observed');
     expect(message).toContain('restoreFootprint');
   });
 });
@@ -579,5 +566,89 @@ describe('B7: start() must not overlap runs', () => {
 
     guardian.stop();
     fs.unlinkSync(logFile);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B10 — getAccount RPC method removed: account sequence via getLedgerEntries
+// ---------------------------------------------------------------------------
+
+describe('B10: account sequence is read from getLedgerEntries, not getAccount', () => {
+  test('extendEntry succeeds when no getAccount RPC method is served', async () => {
+    // The guardian must NOT call getAccount. If it does, the FakeRpc would
+    // throw 'unexpected RPC method getAccount' (the case was removed above).
+    // instanceTtls: first read (pre-extend) = 100, second read (post-extend) = 500000.
+    const { guardian, rpc } = guardianWith(
+      { instanceTtls: [100, 500000] },
+      { watchCode: false },
+    );
+    const result = await guardian.extendEntry(CONTRACT_ID, undefined, 30);
+    expect(result.ttlIncreased).toBe(true);
+    const methods = rpc.requests.map((r) => r.method);
+    expect(methods).not.toContain('getAccount');
+    expect(methods).toContain('getLedgerEntries');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B12 — double sequence increment: buildTx was called twice on the same
+//        Account object, incrementing the sequence N → N+2 instead of N → N+1,
+//        causing txBadSeq on the network.
+// ---------------------------------------------------------------------------
+
+describe('B12: transaction sequence is incremented exactly once per submission', () => {
+  test('the submitted transaction carries account sequence + 1, not + 2', async () => {
+    const submittedTxs: string[] = [];
+    const { guardian } = guardianWith(
+      { instanceTtls: [100, 500000] },
+      { watchCode: false },
+      {
+        onSubmit: (_unsigned: string, signed: string): void => {
+          submittedTxs.push(signed);
+        },
+      },
+    );
+    await guardian.extendEntry(CONTRACT_ID, undefined, 30);
+    expect(submittedTxs.length).toBeGreaterThan(0);
+    // The FakeRpc serves accountEntryB64 with seqNum: 0n.
+    // new Account(pub, '0') → account with base sequence 0.
+    // TransactionBuilder.build() increments once → sequence 1 in the tx.
+    const env = xdr.TransactionEnvelope.fromXDR(submittedTxs[0], 'base64');
+    const txSeq = String((env.v1().tx() as unknown as { seqNum: () => unknown }).seqNum());
+    expect(txSeq).toBe('1'); // base 0 + 1 increment = 1, not 2
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B11 — simulateTransaction returns transactionData (not sorobanData) in
+//        Soroban RPC protocol 22+. The guardian must accept both field names.
+// ---------------------------------------------------------------------------
+
+describe('B11: simulateTransaction transactionData field accepted alongside sorobanData', () => {
+  test('extension succeeds when simulate returns transactionData instead of sorobanData', async () => {
+    // instanceTtls: first read (pre-extend) = 100, second read (post-extend) = 500000.
+    const rpc = new FakeRpc({
+      instanceTtls: [100, 500000],
+      responder: (method: string, params: Record<string, unknown>): unknown => {
+        if (method !== 'simulateTransaction') return undefined;
+        const envelope = xdr.TransactionEnvelope.fromXDR(String(params.transaction), 'base64');
+        const txExt = (envelope.v1().tx() as unknown as {
+          ext: () => { sorobanData?: () => { resources?: () => { footprint?: () => xdr.LedgerFootprint } } };
+        }).ext();
+        const footprint = txExt.sorobanData?.()?.resources?.()?.footprint?.();
+        const data = new SorobanDataBuilder().setReadOnly(footprint?.readOnly?.() ?? []).build();
+        // Return transactionData (not sorobanData) to simulate protocol 22+ RPC.
+        return { transactionData: data.toXDR('base64'), minResourceFee: '100' };
+      },
+    });
+    const guardian = new TTLGuardian(baseConfig({ watchCode: false }), new QuietNotifier(), {
+      fetchImpl: rpc.fetchImpl as unknown as typeof fetch,
+      pollAttempts: 3,
+      pollDelayMs: 0,
+    });
+    const result = await guardian.extendEntry(CONTRACT_ID, undefined, 30);
+    expect(result.ttlIncreased).toBe(true);
+    const methods = rpc.requests.map((r) => r.method);
+    expect(methods).toContain('simulateTransaction');
   });
 });

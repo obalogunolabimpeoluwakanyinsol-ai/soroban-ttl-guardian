@@ -26,6 +26,13 @@ import {
 import { Notifier, ConsoleNotifier } from './notifier';
 import { Logger } from './logger';
 import { daysToLedgers, ledgersToDays } from './ledger';
+import { buildArchivalConfigKeyXdr } from './keys';
+import {
+  decodeAccountBalanceStroops,
+  decodeArchivalTtlSettings,
+  decodeContractDataPayload,
+  decodeAccountSequence,
+} from './entrydecode';
 
 /** One entry as returned by the raw getLedgerEntries JSON-RPC method. */
 interface RawLedgerEntry {
@@ -41,11 +48,6 @@ interface RawLedgerEntriesResult {
   latestLedger: number;
 }
 
-interface RawGetAccountResult {
-  id: string;
-  sequence: string;
-}
-
 interface RawSendTransactionResult {
   status: string;
   hash?: string;
@@ -58,7 +60,10 @@ interface RawGetTransactionResult {
 }
 
 interface RawSimulateResult {
+  /** Protocol 20–21: sorobanData (older field name). */
   sorobanData?: string;
+  /** Protocol 22+: transactionData (renamed from sorobanData). */
+  transactionData?: string;
   minResourceFee?: string;
 }
 
@@ -144,8 +149,10 @@ export class TTLGuardian {
     return { latestLedger: result.latestLedger, byKey };
   }
 
-  private decodeLedgerEntry(entryB64: string): xdr.LedgerEntry {
-    return xdr.LedgerEntry.fromXDR(entryB64, 'base64');
+  private decodeLedgerEntry(entryB64: string): never {
+    throw new Error(
+      `Whole-ledger-entry decoding is not used: the RPC returns entries in the network's raw arm layout, decoded by src/entrydecode.ts (received ${entryB64.slice(0, 12)}…).`,
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -183,11 +190,7 @@ export class TTLGuardian {
   }
 
   protected buildArchivalConfigKey(): xdr.LedgerKey {
-    return xdr.LedgerKey.configSetting(
-      new xdr.LedgerKeyConfigSetting({
-        configSettingId: xdr.ConfigSettingId.configSettingStateArchival(),
-      }),
-    );
+    return xdr.LedgerKey.fromXDR(buildArchivalConfigKeyXdr(), 'base64');
   }
 
   /**
@@ -205,22 +208,18 @@ export class TTLGuardian {
     if (!raw || raw.xdr === undefined) {
       throw new Error(archivalErrorMessage(contractId, 'instance'));
     }
-    const entry = this.decodeLedgerEntry(raw.xdr);
-    const data = entry.data();
-    if (data.switch().name !== 'contractData') {
-      throw new Error(`Contract instance entry for ${contractId} is not contractData`);
-    }
-    const val = data.contractData().val();
-    if (val.switch().name !== 'scvContractInstance') {
-      throw new Error(`Contract instance entry for ${contractId} has no contract instance value`);
-    }
-    const executable = val.instance().executable();
-    if (executable.switch().name !== 'contractExecutableWasm') {
+    const decoded = decodeContractDataPayload(raw.xdr);
+    if (!decoded.isContractInstance) {
       throw new Error(
-        `Contract ${contractId} is not wasm-backed (executable=${executable.switch().name}); no code entry to watch.`,
+        `Contract instance entry for ${contractId} has no contract instance value; decoded arm payload: ${JSON.stringify(decoded)}`,
       );
     }
-    const key = this.buildCodeKey(Buffer.from(executable.wasmHash()));
+    if (decoded.wasmHash === null) {
+      throw new Error(
+        `Contract ${contractId} is not wasm-backed (no wasm hash in its instance entry); no code entry to watch.`,
+      );
+    }
+    const key = this.buildCodeKey(decoded.wasmHash);
     this.codeKeyCache.set(contractId, key);
     return key;
   }
@@ -287,24 +286,19 @@ export class TTLGuardian {
     if (!raw || raw.xdr === undefined) {
       throw new Error('Could not read the network contractStateArchival configuration setting.');
     }
-    const entry = this.decodeLedgerEntry(raw.xdr);
-    const data = entry.data();
-    if (data.switch().name !== 'configSetting') {
-      throw new Error('The contractStateArchival ledger entry is not a configSetting entry.');
-    }
-    const settings = data.configSetting().stateArchivalSettings();
-    const maxTtl = Number(settings.maxEntryTtl());
-    if (!Number.isFinite(maxTtl) || maxTtl <= 0) {
-      throw new Error(`The network reported an unusable maxEntryTtl: ${settings.maxEntryTtl()}`);
-    }
+    const { maxEntryTtl } = decodeArchivalTtlSettings(raw.xdr);
+    const maxTtl = maxEntryTtl;
     this.maxEntryTtlLedgers = maxTtl;
     return maxTtl;
   }
 
   /**
-   * Rejects configurations whose extendToDays converts to more ledgers than the
-   * network's maxEntryTtl, before any fee is spent. The error names the
-   * contract, the requested ledger count and the network maximum.
+   * Rejects configurations whose extendToDays converts to ledgers at or above
+   * the network's maxEntryTtl, before any fee is spent. The network itself
+   * rejects extendFootprintTtl with extendTo == maxEntryTtl and accepts
+   * maxEntryTtl - 1 (observed live on testnet; see docs/live-proof.md), so the
+   * guard uses the same boundary. The error names the contract, the requested
+   * ledger count and the network maximum.
    */
   protected async validateMaxTtl(): Promise<number> {
     if (this.skipMaxTtlValidation) {
@@ -318,15 +312,15 @@ export class TTLGuardian {
     const problems: string[] = [];
     for (const entry of this.config.entries) {
       const ledgers = daysToLedgers(entry.extendToDays, this.ledgerCloseSeconds);
-      if (ledgers > maxTtl) {
+      if (ledgers >= maxTtl) {
         problems.push(
-          `${entry.contractId}: extendToDays=${entry.extendToDays} converts to ${ledgers} ledgers, above the network maxEntryTtl of ${maxTtl} ledgers`,
+          `${entry.contractId}: extendToDays=${entry.extendToDays} converts to ${ledgers} ledgers, at or above the network maxEntryTtl of ${maxTtl} ledgers (the network accepts at most maxEntryTtl - 1 = ${maxTtl - 1} ledgers)`,
         );
       }
     }
     if (problems.length > 0) {
       throw new Error(
-        `extendToDays exceeds the network maximum entry TTL (maxEntryTtl=${maxTtl} ledgers):\n  - ${problems.join('\n  - ')}`,
+        `extendToDays reaches the network maximum entry TTL (maxEntryTtl=${maxTtl} ledgers; the network accepts at most maxEntryTtl - 1):\n  - ${problems.join('\n  - ')}`,
       );
     }
     return maxTtl;
@@ -359,13 +353,8 @@ export class TTLGuardian {
       if (!raw || raw.xdr === undefined) {
         return { balanceXlm: 0, isCritical: true };
       }
-      const entry = this.decodeLedgerEntry(raw.xdr);
-      const data = entry.data();
-      if (data.switch().name !== 'account') {
-        return { balanceXlm: 0, isCritical: true };
-      }
-      const balanceStroops = Number(data.account().balance());
-      const balanceXlm = balanceStroops / 10_000_000;
+      const balanceStroops = decodeAccountBalanceStroops(raw.xdr);
+      const balanceXlm = Number(balanceStroops) / 10_000_000;
       return { balanceXlm, isCritical: balanceXlm < this.config.feePayerMinBalanceXlm };
     } catch {
       // If the balance cannot be read (unfunded account, RPC failure), treat as critical.
@@ -402,10 +391,19 @@ export class TTLGuardian {
 
     try {
       const keypair = Keypair.fromSecret(this.getFeePayerSecret());
-      const accountRaw = await this.rpc<RawGetAccountResult>('getAccount', {
-        address: keypair.publicKey(),
-      });
-      const account = new Account(keypair.publicKey(), String(accountRaw.sequence));
+      // There is no getAccount JSON-RPC method. The SDK's Server.getAccount is
+      // a client-side helper that builds the account LedgerKey and reads the
+      // account ledger entry through getLedgerEntries (see the SDK's
+      // rpc/server.js); this guardian does the same through its raw RPC layer,
+      // decoding the sequence number from the returned entry.
+      const accountKey = this.buildAccountKey(keypair.publicKey());
+      const { byKey: accountByKey } = await this.readLedgerEntries([accountKey]);
+      const rawAccountEntry = accountByKey.get(accountKey.toXDR('base64'));
+      if (!rawAccountEntry || rawAccountEntry.xdr === undefined) {
+        throw new Error(`Fee-payer account ${keypair.publicKey()} not found on this network.`);
+      }
+      const sequence = decodeAccountSequence(rawAccountEntry.xdr);
+      const account = new Account(keypair.publicKey(), sequence);
 
       const sorobanData = new SorobanDataBuilder().setReadOnly(keys).build();
 
@@ -421,6 +419,10 @@ export class TTLGuardian {
           .build();
 
       // extendTo is a relative ledger count; footprint keys are read-only.
+      // Build the unsigned tx for simulation and for the onSubmit callback.
+      // Note: each TransactionBuilder.build() call mutates `account` by
+      // incrementing its sequence number, so the unsigned and signed builds
+      // each need a fresh Account object derived from the same base sequence.
       const unsignedTx = buildTx('100', sorobanData);
       const unsignedXdr = unsignedTx.toXDR();
 
@@ -429,8 +431,9 @@ export class TTLGuardian {
       });
       let finalData = sorobanData;
       let fee = '100';
-      if (simulated.sorobanData !== undefined) {
-        const merged = new SorobanDataBuilder(simulated.sorobanData);
+      if (simulated.transactionData !== undefined || simulated.sorobanData !== undefined) {
+        const dataB64 = simulated.transactionData ?? simulated.sorobanData;
+        const merged = new SorobanDataBuilder(dataB64);
         const footprint = merged.build().resources().footprint();
         const unionKeys = [...footprint.readOnly(), ...keys];
         const seen = new Set<string>();
@@ -447,7 +450,18 @@ export class TTLGuardian {
         fee = String(Math.max(100, Number(simulated.minResourceFee) + 100));
       }
 
-      const finalTx = buildTx(fee, finalData);
+      // The first buildTx call incremented account's internal sequence number.
+      // Reset it to the base sequence so finalTx uses the correct N+1 (not N+2).
+      const finalAccount = new Account(keypair.publicKey(), sequence);
+      const finalTx = new TransactionBuilder(finalAccount, {
+        fee,
+        networkPassphrase: this.config.networkPassphrase,
+      })
+        .addOperation(Operation.extendFootprintTtl({ extendTo: extendToLedgers }))
+        .setSorobanData(finalData)
+        .setNetworkPassphrase(this.config.networkPassphrase)
+        .setTimeout(30)
+        .build();
       finalTx.sign(keypair);
       const signedXdr = finalTx.toXDR();
       this.onSubmit?.(unsignedXdr, signedXdr);
@@ -837,10 +851,14 @@ function errorReport(target: WatchTarget, message: string): EntryReport {
 function archivalErrorMessage(contractId: string, kind: EntryKind): string {
   const target = kind === 'key' ? 'a configured storage key' : `the contract ${kind} entry`;
   return (
-    `No live ledger entry was returned for ${target} of ${contractId}. ` +
-    'The guardian cannot tell an entry that never existed from one whose TTL expired and was archived: ' +
-    'the RPC returns no entry in both cases. If the entry expired, restoring it is a manual, on-chain ' +
-    'recovery path (a restoreFootprint transaction, e.g. via the Stellar CLI) that this tool does not perform.'
+    `No live ledger entry was returned for ${target} of ${contractId}: ` +
+    'the getLedgerEntries response contained no entry for its key. That is what the network ' +
+    'returned live for a contract ID that does not exist (an empty entries array; recorded in ' +
+    'docs/live-proof.md). An entry whose TTL expired and was archived would also have no live ' +
+    'entry, but this repository has not observed the RPC response for an entry that expired ' +
+    'during its runs, so no claim is made about that case. If the entry expired, restoring it ' +
+    'is a manual, on-chain recovery path (a restoreFootprint transaction, e.g. via the Stellar ' +
+    'CLI) that this tool does not perform.'
   );
 }
 

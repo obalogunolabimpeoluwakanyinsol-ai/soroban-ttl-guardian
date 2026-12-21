@@ -1,6 +1,21 @@
 import { StrKey, xdr } from '@stellar/stellar-sdk';
 
 /**
+ * Builds the base64 LedgerKey XDR for the network's contractStateArchival
+ * config-setting entry — the entry that carries maxEntryTtl, minPersistentTtl
+ * and minTemporaryTtl. Used by the guardian's maximum-TTL validation and by
+ * the live-proof script, which records the values it reads there as evidence.
+ */
+export function buildArchivalConfigKeyXdr(): string {
+  const key = xdr.LedgerKey.configSetting(
+    new xdr.LedgerKeyConfigSetting({
+      configSettingId: xdr.ConfigSettingId.configSettingStateArchival(),
+    }),
+  );
+  return key.toXDR('base64');
+}
+
+/**
  * Builds the base64 LedgerKey XDR for a contract-data storage entry whose key
  * is a symbol (the common `#[contracttype]`-mapped storage layout), for the
  * `ttl-guardian key` helper command.
