@@ -24,7 +24,7 @@ The guardian exists to prevent these expirations from happening silently in prod
 │  │  checkEntry(contractId, key?)                                 │   │
 │  │    getLedgerEntries(ledgerKey) -> liveUntilLedgerSeq          │   │
 │  │    ttlLedgers = liveUntilLedgerSeq - latestLedger             │   │
-│  │    ttlDays = ttlLedgers * avgCloseSeconds / 86400             │   │
+│  │    ttlDays = ttlLedgers * ledgerCloseSeconds / 86400    │   │
 │  └───────────────────────┬──────────────────────────────────────┘   │
 │                           │                                          │
 │                    ┌──────▼──────┐                                   │
@@ -57,17 +57,9 @@ The guardian exists to prevent these expirations from happening silently in prod
 
 ## TTL to days conversion
 
-TTL is always stored and computed in **ledgers**. Human-configured thresholds (`warnThresholdDays`, `criticalThresholdDays`, `extendToDays`) are converted to ledgers using a dynamically-computed average ledger close time.
+TTL is always stored and computed in **ledgers**. Human-configured thresholds (`warnThresholdDays`, `criticalThresholdDays`, `extendToDays`) are converted to ledgers using the configured `ledgerCloseSeconds` value (default 5 s, the Stellar mainnet target).
 
-The guardian tracks two consecutive `(sequence, wallClockTime)` observations and computes:
-
-```
-avgCloseSeconds = (currTime - prevTime) / (currSeq - prevSeq)
-```
-
-This is recomputed on every `checkEntry` call via `refreshAvgCloseSeconds()`. If the computed value is outside the plausible range (1–30 seconds), the previous value is retained. On first run, the fallback constant (6 seconds) is used.
-
-This design ensures the ledger-to-days conversion never silently drifts due to a stale hardcoded constant.
+The close time is **never measured from the network**. The guardian reads exactly one number, `config.ledgerCloseSeconds`, and uses it for every conversion in both directions (ledgers → days for reporting, days → ledgers for thresholds and extension targets). If a network's close time changes, update the config value; no runtime recalibration exists.
 
 ## Skip-if-above-threshold
 
@@ -102,7 +94,7 @@ src/
 ├── types.ts          Config schema (zod), runtime types, log entry types
 ├── config.ts         Config file loader and validator
 ├── guardian.ts       TTLGuardian class (checkEntry, extendEntry, runOnce, start, stop)
-├── ledger.ts         Ledger-to-days conversion helpers
+├── ledger.ts         Day↔ledger conversion helpers (configured close time)
 ├── logger.ts         Append-only NDJSON logger
 ├── notifier.ts       Notifier interface + ConsoleNotifier implementation
 ├── cli.ts            Commander CLI (check, extend, run commands)

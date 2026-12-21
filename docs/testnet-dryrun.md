@@ -1,5 +1,13 @@
 # Testnet Dry-Run: TTL Check/Extend Cycle
 
+> **Historical manual run.** This page is a hand-copied transcript of a manual
+> run performed on 2026-10-06. Its contract ID, transaction hashes, ledger numbers
+> and log lines cannot be re-derived or replayed from anything stored in this
+> repository. Treat the procedure as reproducible, the recorded values as not.
+> When the scripted live proof lands, it stores machine-checkable evidence
+> (envelopes, raw RPC traffic, hashes) under `evidence/` and this note will point
+> there instead.
+
 This document records a real end-to-end TTL check and extend cycle against Soroban
 testnet run on **2026-10-06**.
 

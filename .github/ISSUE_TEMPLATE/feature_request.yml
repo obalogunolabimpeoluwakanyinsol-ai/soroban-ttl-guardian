@@ -1,0 +1,33 @@
+name: Feature request
+description: Suggest a capability for the guardian.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: The operational situation you are in, not the solution you want.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should the guardian do instead?
+      description: Concrete behaviour: config fields, CLI flags, report/log output.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: I have read the "Out of scope" lists in README.md and CONTRIBUTING.md.
+          required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Existing config, scripts, or other tools that almost cover it.
