@@ -159,8 +159,27 @@ function writeScenarioConfig(scenario: ScenarioRecord): string {
   if (scenario.config === undefined) throw new Error(`scenario ${scenario.id} has no stored config`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-replay-'));
   const file = path.join(dir, 'config.json');
-  fs.writeFileSync(file, JSON.stringify(scenario.config), 'utf-8');
+  // The stored config's logFile names a directory that existed only on the
+  // machine that recorded the run. The replay must never depend on that path:
+  // write the stored config with its logFile redirected into this fresh
+  // throwaway directory, which the caller removes afterwards.
+  const stored = JSON.parse(JSON.stringify(scenario.config)) as { logFile?: string };
+  stored.logFile = path.join(dir, 'replay.log');
+  fs.writeFileSync(file, JSON.stringify(stored), 'utf-8');
   return file;
+}
+
+/** Parses a stored scenario config with its logFile redirected into a fresh
+ *  throwaway directory, for replay paths that construct a guardian directly.
+ *  Returns the parsed config and the directory to remove afterwards. */
+function scenarioConfigWithTempLog(
+  scenario: ScenarioRecord,
+): { config: ReturnType<typeof GuardianConfigSchema.parse>; dir: string } {
+  if (scenario.config === undefined) throw new Error(`scenario ${scenario.id} has no stored config`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-replay-'));
+  const stored = JSON.parse(JSON.stringify(scenario.config)) as Record<string, unknown>;
+  stored.logFile = path.join(dir, 'replay.log');
+  return { config: GuardianConfigSchema.parse(stored), dir };
 }
 
 function secretEnv(): { secret: string; restore: () => void } {
@@ -241,6 +260,18 @@ describe('live proof evidence — scenario replay through the tool', () => {
     }
   });
 
+  test('every recorded scenario config carries a logFile value the replay can redirect', () => {
+    // Future recordings store a machine-independent placeholder name; the
+    // legacy recording stores an absolute path from the machine that made it.
+    // Either way the replay redirects logFile into a throwaway directory, so
+    // only the field's presence and type are asserted here.
+    for (const scenario of run.scenarios) {
+      const cfg = scenario.config as { logFile?: string } | undefined;
+      if (cfg === undefined) continue;
+      expect(typeof cfg.logFile).toBe('string');
+    }
+  });
+
   test('CLI-recorded scenarios replay to identical output offline', async () => {
     for (const scenario of replayable.filter((s) => s.replay.kind === 'cli')) {
       const plan = scenario.replay as Extract<ReplayPlan, { kind: 'cli' }>;
@@ -264,7 +295,7 @@ describe('live proof evidence — scenario replay through the tool', () => {
     expect(boundaryScenarios.length).toBe(2);
     for (const scenario of boundaryScenarios) {
       const plan = scenario.replay as Extract<ReplayPlan, { kind: 'guardianExtend' }>;
-      const config = GuardianConfigSchema.parse(scenario.config);
+      const { config, dir } = scenarioConfigWithTempLog(scenario);
       // The guardian signs the transaction it builds, so the replay needs a
       // throwaway secret in the environment, exactly like the live run had.
       const env = secretEnv();
@@ -292,6 +323,7 @@ describe('live proof evidence — scenario replay through the tool', () => {
         }
       } finally {
         env.restore();
+        fs.rmSync(dir, { recursive: true, force: true });
       }
     }
   }, 120000);
@@ -301,7 +333,7 @@ describe('live proof evidence — scenario replay through the tool', () => {
       (s) => s.replay.kind === 'guardianExtend' && s.replayExpectThrow === true,
     )) {
       const plan = scenario.replay as Extract<ReplayPlan, { kind: 'guardianExtend' }>;
-      const config = GuardianConfigSchema.parse(scenario.config);
+      const { config, dir } = scenarioConfigWithTempLog(scenario);
       const env = secretEnv();
       const guardian = new TTLGuardian(config, undefined, {
         fetchImpl: replayFetch(scenario.replayRpc ?? []),
@@ -319,6 +351,7 @@ describe('live proof evidence — scenario replay through the tool', () => {
         }
       } finally {
         env.restore();
+        fs.rmSync(dir, { recursive: true, force: true });
       }
       expect(message).toBe(expected);
     }
