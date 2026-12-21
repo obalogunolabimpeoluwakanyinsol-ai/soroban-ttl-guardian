@@ -334,3 +334,131 @@ The Design decisions section claimed the average ledger close time is
   manual parse and a promise that an automated check "is planned".
 
 **Total tests: 71 (was 67)**
+
+## 2026-12-21 — group D, part 1: three bugs found by the live run (B10–B12)
+
+**B10 — the fee-payer account was fetched through a nonexistent RPC method**
+- `extendTargets` called a raw JSON-RPC method named `getAccount` with an
+  `address` parameter. No such JSON-RPC method exists: the SDK's
+  `Server.getAccount(address)` is a client-side helper that builds the account
+  `LedgerKey` and reads the account ledger entry through `getLedgerEntries`
+  (see `node_modules/@stellar/stellar-sdk/lib/rpc/server.js`, key `getAccount`).
+  The guardian now builds the account key itself, reads the entry with
+  `getLedgerEntries` and decodes the sequence number with the new
+  `decodeAccountSequence()` in `src/entrydecode.ts` — the same construction the
+  SDK helper uses, on this repository's own raw RPC layer. The live proof also
+  records, verbatim, what the RPC answers when asked directly for a `getAccount`
+  method (scenario `rpc-getaccount-probe` in `evidence/run.json`).
+- Test: `src/guardian.bugs.test.ts` "B10: account sequence is read from
+  getLedgerEntries, not getAccount" — the fake RPC serves no `getAccount` case and
+  the test asserts the method never appears in the request log while an extension
+  still succeeds. Shown failing against the pre-fix code (see the group D notes in
+  `docs/final-audit.md` for the demonstration).
+
+**B11 — simulateTransaction result field name**
+- The raw simulate response on today's testnet carries the extension footprint and
+  fee under `transactionData`, not `sorobanData` (7 occurrences of `transactionData`
+  and 0 of `sorobanData` in the recorded raw responses of `evidence/run.json`,
+  protocol 30). The guardian now accepts `transactionData` first and falls back to
+  `sorobanData` for older protocol versions.
+- Test: `src/guardian.bugs.test.ts` "B11: extension succeeds when simulate returns
+  transactionData instead of sorobanData".
+
+**B12 — double sequence-number increment**
+- `extendTargets` built the unsigned transaction and the signed transaction from
+  the same SDK `Account` object; each `TransactionBuilder.build()` increments the
+  account's sequence, so the signed transaction carried base+2 instead of base+1
+  and the network rejected it with a sequence error. The signed build now uses a
+  fresh `Account` derived from the same base sequence read from the ledger entry.
+- Test: `src/guardian.bugs.test.ts` "B12: the submitted transaction carries
+  account sequence + 1, not + 2".
+
+**Raw ledger-entry decoding**
+- The RPC's `getLedgerEntries` returns entry XDR in the network's raw arm layout;
+  the previous whole-`LedgerEntry` SDK parse threw on it. New
+  `src/entrydecode.ts` decodes exactly the arms the guardian needs
+  (contract-data for the wasm hash, account for balance and sequence,
+  config-setting for the archival TTL limits), covered by
+  `src/entrydecode.test.ts`; `src/keys.ts` gained the shared archival-config
+  key builder used by the guardian and the proof script.
+
+## 2026-12-21 — group D, part 2: live testnet proof, boundary guard, evidence replay
+
+**The startup maximum-TTL guard now matches the network boundary**
+- Live probes on testnet (protocol 30, maxEntryTtl 3110400 ledgers) showed the
+  network rejects an `extendFootprintTtl` with `extendTo == maxEntryTtl` and
+  accepts `extendTo == maxEntryTtl - 1` (boundary scenario `extendto-equal-maxentryttl`
+  recorded the rejection verbatim; `extendto-maxentryttl-minus-one` recorded the
+  accepted extension to 3110399 ledgers). `validateMaxTtl` previously rejected
+  only values above `maxEntryTtl`; it now rejects values at or above it and its
+  message names the accepted maximum (`maxEntryTtl - 1`). Two boundary tests were
+  written first and the equal-boundary one shown failing against the old guard
+  before the fix. The README config reference and `ARCHITECTURE.md` state the
+  observed boundary.
+
+**The missing-entry message states only what was observed**
+- For a contract ID that does not exist, the RPC's `getLedgerEntries` returns
+  `{"entries":[],"latestLedger":…}` (recorded raw in the scenarios
+  `nonexistent-contract-id` and `run-exit-code-1-error-entry`). An actually
+  expired entry could not be produced within a run: the smallest temporary TTL
+  the network grants is 720 ledgers (about an hour) and TTLs can only be
+  extended, never lowered. `archivalErrorMessage`, the README and
+  `docs/claims-audit.md` no longer claim that the RPC returns no entry "in both
+  cases"; they state the empty-entries observation, say the expired-entry
+  response was not observed, and keep the manual `restoreFootprint` recovery
+  note. A direct `getAccount` JSON-RPC probe is also recorded (error -32601,
+  "method not found"), alongside the SDK source fact that its
+  `Server.getAccount` helper reads the account ledger entry through
+  `getLedgerEntries`.
+
+**Live proof script and evidence**
+- New `scripts/live-proof.ts` and `npm run live:proof`: builds this repository's
+  own `testnet/counter` contract (persistent COUNTER plus temporary TEMP entry,
+  `increment`), generates a faucet-funded throwaway fee payer (secret only in a
+  git-ignored `.live-proof-keys.json`, never printed), deploys the contract so
+  the run has its own contract ID, and records 18 scenarios in
+  `evidence/run.json`: checks of instance and code entries, a grouped
+  instance+code+key extension in one transaction (footprint carried all three
+  keys), real `run` exit codes 0 (healthy extension), 1 (error entry: a
+  nonexistent contract ID) and 2 (critical entry; the fee-payer-critical run is
+  its own scenario), `run --json`, both startup rejections at the maximum TTL,
+  both network boundary probes, the nonexistent-contract check/run, the
+  fee-payer-below-minimum run, and the live temporary-entry response with the
+  expiry-infeasibility note. Every scenario stores the raw JSON-RPC requests
+  and responses, envelopes where one exists, ledger numbers, transaction hashes
+  (each recomputed offline from the stored signed envelope), the tool's printed
+  output and exit code, and a premise-assertion trail.
+- Scenario independence: every scenario reads the live state it depends on
+  immediately before running and derives its thresholds from that read
+  (warn just above the TTL just read for extension cases, critical just above it
+  for the exit-2 case, extendTo capped at `maxEntryTtl - 1`); each mutating
+  scenario asserts its premise and aborts the run with a clear message instead of
+  recording a misleading result; the TTL-capping boundary probes run last. Two
+  earlier full runs of the script (recorded 11:26 and 12:31 UTC) had mismatched
+  scenarios — thresholds computed from state an earlier scenario had spoiled,
+  plus a transaction-hash pattern that never matched the human run output — and
+  were discarded rather than committed; the committed `evidence/run.json` and
+  `docs/live-proof.md` come from one complete clean run in which all 18
+  scenarios matched. Fresh keys and a fresh contract are created for every run;
+  only the wasm build is reused when already present (recorded as
+  `wasmBuildReused`).
+- New `src/live-proof.replay.test.ts` (10 tests): recomputes every stored hash
+  offline, replays the recorded RPC responses through the real CLI entry point
+  and the guardian with a fake `fetch`, demands identical printed output and
+  exit codes, and scans the tree for secret-shaped strings. Served
+  `getLedgerEntries` entries are re-keyed to the keys the replayed request asked
+  for (the replay signs with a throwaway key); entry bodies stay exactly as
+  recorded.
+- `docs/live-proof.md` is generated by the run (scenario table with exit codes,
+  ledgers and explorer links, boundary findings, a "what could not be observed"
+  section); `docs/testnet-dryrun.md` now only points to it; README and
+  `docs/claims-audit.md` point there too, and the claims audit gained rows for
+  code-entry watching, exit codes, the `key` command, the environment-variable
+  secret, `--json`, the maximum-TTL boundary and the missing/expired-entry
+  wording. `ARCHITECTURE.md` documents the raw RPC transport, the maximum-TTL
+  guard, exit codes and the real module list.
+- `ts-node` is pinned to exactly 10.9.2 like the other dependencies.
+
+**Checks at the tip of this change: typecheck clean, lint clean with zero
+warnings, build clean, 99 tests passing across 7 suites (10 of them the offline
+evidence replay).**

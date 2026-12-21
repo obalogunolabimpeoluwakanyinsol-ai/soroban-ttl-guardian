@@ -87,17 +87,49 @@ Operators may need to respond differently to each.
 
 Every `check`, `extend_attempt`, `extend_success`, `extend_failure`, `critical_alert`, `fee_payer_critical`, and `run_complete` event is written to an NDJSON log file via `fs.appendFileSync`. The log is never truncated or overwritten. This is the audit trail for what was extended and when.
 
+## Network maximum TTL
+
+Before any run spends a fee, `validateMaxTtl` reads the network's
+`contractStateArchival` config entry through raw `getLedgerEntries` and rejects
+any configured `extendToDays` that converts to `maxEntryTtl` ledgers or more.
+The boundary is `maxEntryTtl − 1`: the network itself rejects an
+`extendFootprintTtl` with `extendTo == maxEntryTtl` and accepts
+`extendTo == maxEntryTtl − 1` (both observed live on testnet and recorded in
+`docs/live-proof.md`). The live-proof script may bypass the startup check
+explicitly (`skipMaxTtlValidation`) precisely to record what the network does at
+that boundary.
+
+## RPC transport
+
+Every read and every confirmation goes through raw JSON-RPC `fetch` calls
+(`getLedgerEntries`, `simulateTransaction`, `sendTransaction`, `getTransaction`,
+`getLatestLedger`, `getTransactions`). There is no `getAccount` JSON-RPC method;
+the fee payer's sequence number is read from its account ledger entry via
+`getLedgerEntries` — the same construction the SDK's own `Server.getAccount`
+helper uses — and decoded by `src/entrydecode.ts`. Raw entry XDR is decoded by
+`src/entrydecode.ts` against the layout the RPC actually returns.
+
+## Exit codes
+
+`src/output.ts` maps a run report to a process exit code: 0 when every entry is
+ok or extended, 1 when any entry errored, 2 when any entry or the fee payer is
+critical (critical outranks error).
+
 ## Module structure
 
 ```
 src/
-├── types.ts          Config schema (zod), runtime types, log entry types
-├── config.ts         Config file loader and validator
-├── guardian.ts       TTLGuardian class (checkEntry, extendEntry, runOnce, start, stop)
-├── ledger.ts         Day↔ledger conversion helpers (configured close time)
-├── logger.ts         Append-only NDJSON logger
-├── notifier.ts       Notifier interface + ConsoleNotifier implementation
-├── cli.ts            Commander CLI (check, extend, run commands)
-├── index.ts          Public API exports
-└── guardian.test.ts  Unit tests (mocked RPC)
+├── types.ts            Config schema (zod), runtime types, log entry types
+├── config.ts           Config file loader and validator
+├── guardian.ts         TTLGuardian class (checkEntry, checkCode, extendEntry, runOnce, start, stop)
+├── ledger.ts           Day↔ledger conversion helpers (configured close time)
+├── entrydecode.ts      Decoders for the raw ledger-entry XDR the RPC returns
+├── keys.ts             LedgerKey XDR builders for storage and config entries
+├── txhash.ts           Offline transaction-hash recomputation from envelopes
+├── logger.ts           Append-only NDJSON logger
+├── notifier.ts         Notifier interface + ConsoleNotifier implementation
+├── output.ts           Run-report rendering (--json) and exit-code mapping
+├── cli.ts              Commander CLI (check, extend, run, key commands)
+├── index.ts            Public API exports
+└── *.test.ts           Unit tests (mocked RPC) plus the offline evidence replay suite
 ```
