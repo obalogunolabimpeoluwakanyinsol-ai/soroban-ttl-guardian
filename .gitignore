@@ -3,4 +3,6 @@ dist/
 *.log
 .env
 config.json
+.live-proof-keys.json
+testnet/counter/target/
 

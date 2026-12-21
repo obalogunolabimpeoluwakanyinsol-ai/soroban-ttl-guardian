@@ -13,6 +13,7 @@
     "lint": "eslint src scripts --ext .ts --max-warnings 0",
     "typecheck": "tsc --noEmit && tsc --noEmit -p scripts",
     "clean": "rm -rf dist",
+    "live:proof": "ts-node scripts/live-proof.ts",
     "check:readme-examples": "ts-node scripts/check-readme-examples.ts"
   },
   "dependencies": {
