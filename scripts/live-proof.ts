@@ -397,6 +397,11 @@ function configObject(
   feePayerMinBalanceXlm: number,
   logFile: string,
 ): Record<string, unknown> {
+  // logFile is stored as a machine-independent placeholder name, never an
+  // absolute path: the recorded config must stay portable to any machine that
+  // replays the evidence. The run itself writes that log relative to its
+  // working directory (git-ignored), and the offline replay redirects it into a
+  // throwaway directory of its own.
   return {
     rpcUrl: RPC_URL,
     networkPassphrase: PASSPHRASE,
@@ -689,7 +694,7 @@ async function main(): Promise<void> {
     criticalThresholdDays: 0.5,
     extendToDays: 30,
   };
-  const baseConfigObject = configObject([baseEntry], 1, path.join(PROOF_HOME, 'proof.log'));
+  const baseConfigObject = configObject([baseEntry], 1, 'live-proof.log');
   const baseConfigFile = writeConfig(baseConfigObject);
   const baseConfig = loadConfig(baseConfigFile);
 
@@ -773,7 +778,7 @@ async function main(): Promise<void> {
         extendToDays: t.extendToDays,
       }],
       1,
-      path.join(PROOF_HOME, 'proof-extend.log'),
+      'live-proof-extend.log',
     );
     const extendConfigFile = writeConfig(extendConfigObject);
     const cliResult = await runToolRecorded(['run', '--config', extendConfigFile], recorder);
@@ -851,7 +856,7 @@ async function main(): Promise<void> {
         extendToDays: t.extendToDays,
       }],
       1,
-      path.join(PROOF_HOME, 'proof-run-0.log'),
+      'live-proof-run-0.log',
     );
     const configFile = writeConfig(runConfigObject);
     const result = await runToolRecorded(['run', '--config', configFile], recorder);
@@ -897,7 +902,7 @@ async function main(): Promise<void> {
         extendToDays: 30,
       }],
       1,
-      path.join(PROOF_HOME, 'proof-run-1.log'),
+      'live-proof-run-1.log',
     );
     const configFile = writeConfig(errorConfigObject);
     const result = await runToolRecorded(['run', '--config', configFile], recorder);
@@ -954,7 +959,7 @@ async function main(): Promise<void> {
         extendToDays,
       }],
       1,
-      path.join(PROOF_HOME, 'proof-run-2.log'),
+      'live-proof-run-2.log',
     );
     const configFile = writeConfig(criticalConfigObject);
     const result = await runToolRecorded(['run', '--config', configFile], recorder);
@@ -1011,7 +1016,7 @@ async function main(): Promise<void> {
         extendToDays: t.extendToDays,
       }],
       1,
-      path.join(PROOF_HOME, 'proof-run-json.log'),
+      'live-proof-run-json.log',
     );
     const configFile = writeConfig(jsonConfigObject);
     const result = await runToolRecorded(['run', '--config', configFile, '--json'], recorder);
@@ -1086,7 +1091,7 @@ async function main(): Promise<void> {
         extendToDays: daysForExactLedgers(requestedLedgers),
       }],
       1,
-      path.join(PROOF_HOME, `proof-${id}.log`),
+      `live-proof-${id}.log`,
     );
     const configFile = writeConfig(rejectionConfigObject);
     const result = await runToolRecorded(['run', '--config', configFile], recorder);
@@ -1132,7 +1137,7 @@ async function main(): Promise<void> {
         extendToDays: daysForExactLedgers(targetLedgers),
       }],
       1,
-      path.join(PROOF_HOME, `proof-${boundary}.log`),
+      `live-proof-${boundary}.log`,
     );
     const configFile = writeConfig(boundaryConfigObject);
     const config = loadConfig(configFile);
@@ -1235,7 +1240,7 @@ async function main(): Promise<void> {
         extendToDays: 30,
       }],
       1,
-      path.join(PROOF_HOME, 'proof-missing.log'),
+      'live-proof-missing.log',
     );
     const configFile = writeConfig(missingConfigObject);
     const check = await runToolRecorded(
@@ -1291,7 +1296,7 @@ async function main(): Promise<void> {
     const lowConfigObject = configObject(
       [baseEntry],
       configuredMinimum,
-      path.join(PROOF_HOME, 'proof-low.log'),
+      'live-proof-low.log',
     );
     const configFile = writeConfig(lowConfigObject);
     const result = await runToolRecorded(['run', '--config', configFile], recorder);

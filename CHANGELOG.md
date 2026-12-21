@@ -478,3 +478,31 @@ evidence replay).**
   fixture (removed from the tree by the group C change; its testnet account has
   no ledger entry) is documented in the audit as sensitive residue that git
   history preserves.
+
+## 2026-12-21 — replay portability: recorded logFile paths no longer leak into replays
+
+- Reproduced on a machine without the live run's scratch directories: after
+  removing `/tmp/ttl-proof-home-*`, `npm test` failed the three evidence-replay
+  tests (CLI-recorded scenario replay, guardian-recorded boundary replay, and
+  the boundary error-message test) with `ENOENT … /tmp/ttl-proof-home-…/proof-*.log`
+  — the recorded scenario configs named a log directory that existed only during
+  the live run, and the tests had passed earlier only because that directory
+  was still on disk.
+- Fixed in the test, not in the evidence: every replay now redirects the stored
+  config's `logFile` into a fresh `mkdtemp` throwaway directory before running
+  (the CLI replay rewrites the stored config it writes to disk; the two direct
+  guardian replays parse the stored config with the redirected `logFile`) and
+  removes that directory afterwards. A new assertion checks that every recorded
+  scenario config carries a `logFile` value the replay can redirect. The suite
+  now passes with no `/tmp/ttl-proof-home-*` present, twice in a row, and leaves
+  no `ttl-replay-*` directories behind.
+- `scripts/live-proof.ts` stores `logFile` as a machine-independent placeholder
+  name (`live-proof-*.log`) in every scenario config it records from now on, so
+  future evidence never depends on a machine path; the run itself writes that log
+  relative to its working directory (git-ignored). The recorded evidence and its
+  transactions are unchanged: the legacy recording keeps its original values and
+  the replay redirects them, which is exactly what the fix proves.
+- Clean-machine verification: a fresh clone of this branch ran `npm ci`,
+  `npm run typecheck`, `npm run lint` (zero warnings), `npm run build` and
+  `npm test` green, with `npm test` run twice in a row (100 tests, 7 suites,
+  both runs). Recorded in the pull request with the real output tails.
