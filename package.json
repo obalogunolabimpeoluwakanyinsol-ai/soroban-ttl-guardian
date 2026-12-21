@@ -10,9 +10,10 @@
   "scripts": {
     "build": "tsc",
     "test": "jest",
-    "lint": "eslint src --ext .ts",
-    "typecheck": "tsc --noEmit",
-    "clean": "rm -rf dist"
+    "lint": "eslint src scripts --ext .ts --max-warnings 0",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p scripts",
+    "clean": "rm -rf dist",
+    "check:readme-examples": "ts-node scripts/check-readme-examples.ts"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "12.3.0",
@@ -27,7 +28,34 @@
     "eslint": "8.57.0",
     "jest": "29.7.0",
     "ts-jest": "29.2.3",
+    "ts-node": "^10.9.2",
     "typescript": "5.5.3"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/obalogunolabimpeoluwakanyinsol-ai/soroban-ttl-guardian.git"
+  },
+  "bugs": {
+    "url": "https://github.com/obalogunolabimpeoluwakanyinsol-ai/soroban-ttl-guardian/issues"
+  },
+  "homepage": "https://github.com/obalogunolabimpeoluwakanyinsol-ai/soroban-ttl-guardian#readme",
+  "keywords": [
+    "stellar",
+    "soroban",
+    "ttl",
+    "state-archival",
+    "ledger-entry",
+    "monitoring",
+    "automation"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "CHANGELOG.md",
+    "README.md"
+  ]
 }

@@ -10,13 +10,14 @@ security bugs.
 
 ```bash
 npm ci             # install exactly what package-lock.json pins
-npm run typecheck   # must be clean
-npm run lint        # must be clean
-npm test            # all tests must pass
+npm run typecheck   # must be clean (src and scripts)
+npm run lint       # must be clean; warnings fail the run
+npm test           # all tests must pass
 npm run build       # must succeed
+npm run check:readme-examples  # README examples must still compile and validate
 ```
 
-All five checks must pass before submitting a PR. Always install with `npm ci`, not
+All six checks must pass before submitting a PR. Always install with `npm ci`, not
 `npm install`, so your local dependency tree matches the lockfile CI uses.
 
 ## What we accept

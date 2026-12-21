@@ -261,3 +261,76 @@ The Design decisions section claimed the average ledger close time is
   against the live schema before being marked verified.
 - Marked `docs/testnet-dryrun.md` as a historical, non-replayable manual transcript
   at the top of the file.
+
+## 2026-12-21
+
+### Branch: `group-c-ci-hygiene`
+
+**CI runs on Node 20 and 22, fails on any lint warning, and proves a clean clone builds**
+- `.github/workflows/ci.yml`: the lint/typecheck/build/test job is now a Node 20/22
+  matrix; every matrix run prints test coverage (`npm test -- --coverage
+  --coverageReporters=text`); the Lint step runs the strict script (`--max-warnings 0`),
+  so a warning fails CI. A second job checks the commit out into a subdirectory with no
+  npm cache and runs `npm ci && npm run build && npm test` with nothing prebuilt.
+  No step in the file performs network I/O; the only network use is the `npm ci`
+  install itself (npm registry / runner cache), stated in a comment at the top of the
+  workflow. Tests inject fake RPC endpoints and never reach an RPC node.
+
+**The three lint warnings are gone; zero warnings is now the enforced baseline**
+- Added explicit return types at the three flagged sites: the `shutdown` arrow in
+  `src/cli.ts`, the `buildTx` arrow in `src/guardian.ts` (return type `Transaction`),
+  and the `INSTANCE_KEY_B64` IIFE in `src/guardian.bugs.test.ts`. The lint script is
+  now `eslint src scripts --ext .ts --max-warnings 0` and covers `scripts/` as well.
+
+**README example checks run as a script and as tests**
+- New `npm run check:readme-examples` (`scripts/check-readme-examples.ts`): extracts
+  the README's TypeScript notifier example, rewrites the package import to the local
+  `src/index` module and compiles it with the repository's own TypeScript
+  (`node_modules/typescript/bin/tsc`, no `npx`, offline); then parses the README's JSON
+  config example and validates it with `GuardianConfigSchema` after substituting a
+  run-time-generated throwaway secret. The script initially shipped broken on this
+  branch: it computed the relative import path from `os.tmpdir()` while writing the
+  example one directory deeper, so `tsc` reported `TS2307: Cannot find module` for both
+  import lines (failing output recorded below); the path is now computed from the temp
+  directory the example file is written into, and failure output is printed in full.
+- New `src/readme.examples.test.ts` (4 tests): the README config example parses and
+  passes `GuardianConfigSchema`; the same example written to a temp file loads through
+  `loadConfig` once a secret is substituted; every name the README notifier example
+  imports is present in the export surface declared by `src/index.ts`; and no
+  secret-shaped StrKey string (`S` + 55 base-32 characters) exists in any `.ts` file
+  under `src/` or `scripts/`.
+- CI runs `npm run check:readme-examples` in every matrix job.
+
+**No secret-shaped string is committed anywhere**
+- The five committed "throwaway fixture" secret literals across
+  `src/guardian.test.ts`, `src/guardian.features.test.ts` and `src/guardian.bugs.test.ts`
+  (two shared, well-known example StrKeys) are replaced by run-time
+  `Keypair.random().secret()` values. Every test that used a fixture secret derives its
+  expected account ledger key from that same value, so the tests still assert the same
+  behaviour. The repository-wide secret scan run by the live-proof group now stays clean
+  by construction instead of needing an allow-list.
+
+**Project metadata for packaging**
+- `package.json` now carries `repository`, `bugs`, `homepage`, `keywords`, `engines`
+  (`node >=20`) and `files` (`dist`, `docs`, `CHANGELOG.md`, `README.md`).
+  `npm pack --dry-run` lists only compiled output, the two docs pages and the
+  always-included `package.json`/`LICENSE` (46 files total; no sources, tests or scripts
+  in the tarball).
+
+**Typechecking now also covers `scripts/`**
+- `npm run typecheck` runs `tsc --noEmit` for `src/` and `tsc --noEmit -p scripts`
+  through a new `scripts/tsconfig.json`; this caught the `Keypair.secretKey()` misuse
+  in the new check script (SDK v12 exposes `secret()`), fixed before commit.
+
+**Code of conduct**
+- New `CODE_OF_CONDUCT.md`, written for this repository, naming the repository's
+  private security advisory form as the private contact method for conduct reports.
+
+**Docs**
+- `CONTRIBUTING.md`: the pre-PR checklist names all six checks, including
+  `npm run check:readme-examples`.
+- `docs/claims-audit.md`: README rows 5 and 14 now cite the automated checks that prove
+  them (`src/readme.examples.test.ts`, `scripts/check-readme-examples.ts`) instead of a
+  manual parse and a promise that an automated check "is planned".
+
+**Total tests: 71 (was 67)**

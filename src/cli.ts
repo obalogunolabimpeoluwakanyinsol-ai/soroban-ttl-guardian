@@ -86,7 +86,7 @@ export async function runCli(argv: string[]): Promise<number> {
         console.log(`Starting guardian, interval=${opts.interval}m. Press Ctrl+C to stop.`);
         guardian.start(opts.interval);
         // SIGTERM and SIGINT are handled identically: stop, flush the log, exit 0.
-        const shutdown = () => {
+        const shutdown = (): void => {
           guardian.stop();
           guardian.logger.flush();
           process.exit(0);
