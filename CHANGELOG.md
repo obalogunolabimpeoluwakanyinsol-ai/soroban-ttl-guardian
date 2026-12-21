@@ -462,3 +462,19 @@ The Design decisions section claimed the average ledger close time is
 **Checks at the tip of this change: typecheck clean, lint clean with zero
 warnings, build clean, 99 tests passing across 7 suites (10 of them the offline
 evidence replay).**
+
+## 2026-12-21 — group E: final audit from a clean clone
+
+- `docs/final-audit.md` records the audit of the branch tip from a clean clone:
+  `npm ci`, typecheck, lint (zero warnings), build, the full Jest run (99 tests
+  across 7 suites), the offline evidence replay suite alone (10 tests),
+  `npm pack --dry-run` (56.5 kB package, 55 files), a repository and history
+  scan for secret-shaped strings, a scan for attribution text across the tree
+  and the whole branch history, a check that every relative documentation link
+  resolves (5 checked, 0 broken), a recount of every number the docs state, and
+  a row-by-row re-verification of all 45 rows of `docs/claims-audit.md`.
+- Four claims-audit rows (7, 18, 28, 35) cited their evidence imprecisely; their
+  claims held and the citations are now exact. One history-only StrKey test
+  fixture (removed from the tree by the group C change; its testnet account has
+  no ledger entry) is documented in the audit as sensitive residue that git
+  history preserves.
