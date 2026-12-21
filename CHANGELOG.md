@@ -132,6 +132,96 @@ The Design decisions section claimed the average ledger close time is
 
 ## 2026-12-21
 
+### Branch: `group-b-correctness`
+
+**B1 — extendEntry now fails loudly when the TTL does not increase**
+- `extendEntry` previously returned normally even when the post-extension TTL
+  was not greater than the pre-extension TTL, so `processEntry` reported
+  `status=extended` for a failed extension. `extendEntry` now throws with an
+  explicit message; `processEntry` surfaces this as `status=error` with the error
+  message, and the run report's `errorCount` increments. Test: `B1: extendEntry
+  must fail loudly when the TTL does not increase` (2 tests).
+
+**B2 — confirmation replaced with raw JSON-RPC `getTransaction`; no message matching**
+- The confirmation loop previously used the SDK's `getTransaction` parser, which
+  throws `Bad union switch` / `XDR Read Error` on `extendFootprintTtl` result XDR.
+  Those errors were silently swallowed, treating a potentially failed transaction as
+  confirmed. The loop now uses a raw `fetch` RPC call and checks only the `status`
+  field: `SUCCESS` confirms, `FAILED` throws with the decoded result code,
+  `NOT_FOUND` retries until the attempt budget runs out. Test: `B2: confirmation
+  must not swallow failures` (4 tests).
+
+**B3 — contract code (wasm) entry is watched and extended alongside the instance**
+- Each contract now also watches its code entry (`watchCode: true` by default).
+  `resolveCodeKey` reads the instance entry's wasm hash and builds the code ledger
+  key (cached per contract). `processEntry` builds targets for both instance and code,
+  and passes them together to `extendTargets`, which submits one transaction with
+  both keys in the read-only footprint. Config field `watchCode` (default `true`) can
+  suppress this. New CLI commands `check --code` and `extend --code` expose the code
+  entry directly. Test: `B3: watchCode — instance and code entries` (5 tests).
+
+**B4 — `extendToDays` above the network maxEntryTtl is rejected at startup**
+- `runOnce` now reads the network's `contractStateArchival` configuration setting
+  (`maxEntryTtl`) before submitting any transaction. Any entry whose `extendToDays`
+  converts to more ledgers than `maxEntryTtl` aborts the run with a message naming
+  the entry, the requested ledger count and the network maximum. The check can be
+  bypassed with `skipMaxTtlValidation: true` in `GuardianOptions` (live-proof only).
+  Test: `B4: extendToDays above the network maxEntryTtl is rejected` (2 tests).
+
+**B5 — missing/archived entry error message is actionable**
+- `checkEntry` previously threw `"No ledger entry found"`. It now explains that the
+  guardian cannot distinguish an entry that never existed from one whose TTL expired
+  and was archived (the RPC returns no entry in both cases), names the manual recovery
+  path (`restoreFootprint` transaction), and explicitly says what it cannot determine.
+  Test: `B5: missing or archived entry error message` (2 tests).
+
+**B6 — fee-payer secret from environment variable; no-leak guarantee**
+- `loadConfig` reads `TTL_GUARDIAN_FEE_PAYER_SECRET`; the env value wins over the
+  file. `feePayerSecret` in the config file is now optional when the env var is set.
+  Loading fails with a message naming both options when neither provides a secret.
+  The secret is never logged, never included in an error message, and never written to
+  the run report. Test: `B6: fee-payer secret handling` (5 tests, including a full
+  cycle leak scan).
+
+**B7 — overlapping runs are skipped, not stacked; SIGTERM handled like SIGINT**
+- `start()` sets `runInProgress` before each run and checks it on each interval tick.
+  A tick that lands while a run is in progress logs `run_skipped` and returns without
+  starting a second run. `SIGTERM` is handled the same as `SIGINT` (stop, flush,
+  exit 0). Test: `B7: start() must not overlap runs` (1 test).
+
+**B8 — deterministic exit codes for `run`; `--json` output**
+- `run` exits 0 when all entries are ok or extended, 1 when any entry is in error,
+  2 when any entry is critical or the fee payer is critical. `exitCodeForReport` and
+  `renderRunOutput` are extracted to `src/output.ts`. `--json` prints one JSON line
+  containing the full `GuardianReport`. Documented in README. Test: `B8: exit codes
+  for run` (6 unit tests + 3 CLI integration tests).
+
+**B9 — `ttl-guardian key` command and `buildContractDataKeyXdr` helper**
+- `src/keys.ts` exports `buildContractDataKeyXdr({contractId, symbol, durability})`
+  which builds the base64 LedgerKey XDR for a contract-data storage entry with a
+  symbol key. The `key` CLI command prints this XDR for use in the config `keys`
+  array. Test: `B9: buildContractDataKeyXdr` (3 tests) + `B9: ttl-guardian key CLI
+  command` (1 test).
+
+**Test infrastructure fixes**
+- `guardian.test.ts`: updated `TestGuardian` to override `checkTarget` and
+  `extendTargets` (the methods `processEntry` calls) instead of `checkEntry`/
+  `extendEntry`, to match the refactored guardian. Added `watchCode: false` to
+  `BASE_CONFIG` and overrides for `validateMaxTtl`/`readLedgerEntries` to prevent
+  network calls from unit tests. Updated return types in `TxCapturingGuardian` and
+  `TtlChangeTestGuardian` to include `kind` and `ttlIncreased` added in this group.
+- `guardian.features.test.ts`: fixed `voidExt` → `AccountEntryExt` for
+  `accountEntryB64`, fixed `durabilityName` to use `.name` directly (SDK v12 API),
+  corrected TTL queue depths to account for `resolveCodeKey`'s extra instance read,
+  fixed `afterAll` to use `closeAllConnections` before `close`.
+- `guardian.bugs.test.ts`: updated `FakeRpc.fetchImpl` so a custom `responder` falls
+  through to the normal responder for un-overridden methods, preventing an upstream
+  crash when `getAccount` returns undefined.
+
+**Total tests: 67 (was 33)**
+
+## 2026-12-21
+
 ### Branch: `group-a-docs-truth`
 
 **Docs truth pass — ledger close time**

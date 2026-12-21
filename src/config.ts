@@ -1,9 +1,13 @@
 import * as fs from 'fs';
-import { GuardianConfig, GuardianConfigSchema } from './types';
+import { GuardianConfig, GuardianConfigSchema, FEE_PAYER_SECRET_ENV_VAR } from './types';
 
 /**
  * Load and validate a guardian config from a JSON file.
- * Throws a descriptive error if the file is missing or config is invalid.
+ *
+ * The fee-payer secret may come from the file or from the
+ * TTL_GUARDIAN_FEE_PAYER_SECRET environment variable; the environment value
+ * wins. Loading throws a descriptive error (never echoing any secret) when the
+ * file is missing, invalid, or has no usable fee-payer secret.
  */
 export function loadConfig(filePath: string): GuardianConfig {
   let raw: unknown;
@@ -22,5 +26,15 @@ export function loadConfig(filePath: string): GuardianConfig {
     throw new Error(`Invalid guardian config:\n${issues}`);
   }
 
-  return result.data;
+  const config = result.data;
+  const envSecret = process.env[FEE_PAYER_SECRET_ENV_VAR];
+  if (envSecret !== undefined && envSecret.length > 0) {
+    config.feePayerSecret = envSecret;
+  }
+  if (config.feePayerSecret === undefined) {
+    throw new Error(
+      `Invalid guardian config: feePayerSecret is missing. Provide it in the config file or set the ${FEE_PAYER_SECRET_ENV_VAR} environment variable.`,
+    );
+  }
+  return config;
 }

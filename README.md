@@ -73,15 +73,34 @@ bare `ttl-guardian` command also works.
 # Check TTL for a contract instance
 node dist/cli.js check --config config.json --contract C...
 
+# Check TTL for the contract code (wasm) entry
+node dist/cli.js check --config config.json --contract C... --code
+
+# Print the base64 LedgerKey XDR for a contract storage entry (use in config `keys`)
+node dist/cli.js key --contract C... --symbol counter --durability persistent
+
 # Extend TTL manually
 node dist/cli.js extend --config config.json --contract C... --days 30
 
 # Run once (check all entries, extend any below warn threshold)
 node dist/cli.js run --config config.json
 
+# Run once and print machine-readable JSON (useful for cron/monitoring)
+node dist/cli.js run --config config.json --json
+
 # Run continuously every 60 minutes
 node dist/cli.js run --config config.json --interval 60
 ```
+
+### Exit codes for `run`
+
+| Code | Meaning |
+|---|---|
+| `0` | Every entry is ok or was extended; fee payer is healthy |
+| `1` | At least one entry is in error |
+| `2` | At least one entry is critical, or the fee payer is critical |
+
+Critical outranks error: a run containing both exits 2.
 
 ---
 
@@ -91,9 +110,10 @@ node dist/cli.js run --config config.json --interval 60
 |---|---|---|---|
 | `rpcUrl` | string | required | Soroban RPC endpoint |
 | `networkPassphrase` | string | required | Stellar network passphrase |
-| `feePayerSecret` | string | required | Secret key for the account paying extension fees |
+| `feePayerSecret` | string | — | Secret key for the fee-payer account. Optional when `TTL_GUARDIAN_FEE_PAYER_SECRET` is set in the environment (the env value wins). |
 | `feePayerMinBalanceXlm` | number | `10` | XLM balance below which a critical alert fires |
 | `ledgerCloseSeconds` | number | `5` | Ledger close time in seconds used to convert days ↔ ledgers; never measured from the network |
+| `watchCode` | boolean | `true` | Also watch and extend the contract code (wasm) entry alongside the instance entry |
 | `logFile` | string | `ttl-guardian.log` | Path to the append-only NDJSON log |
 | `entries` | array | required | List of entries to watch (see below) |
 
@@ -107,7 +127,7 @@ node dist/cli.js run --config config.json --interval 60
 | `criticalThresholdDays` | number | Fire critical alert when TTL drops to this many days (must be < warn) |
 | `extendToDays` | number | Target TTL in days after extension (must be > warn) |
 
-If `keys` is omitted, only the contract instance TTL is watched. If `keys` is provided, both the instance and each key are watched independently.
+If `keys` is omitted, only the contract instance (and code when `watchCode: true`) TTL is watched.
 
 ---
 
