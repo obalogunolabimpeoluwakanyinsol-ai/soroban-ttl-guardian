@@ -23,8 +23,11 @@ import { loadConfig } from './config';
 import { GuardianConfig, GuardianReport, GuardianOptions } from './types';
 import { Notifier } from './notifier';
 
-const SECRET_IN_FILE = 'SDPB7REPGYLLABHP2MF5BFKVARLA7V53VP4JX3KBODXDMP3T5KNRTY2B'; // throwaway fixture key, never sent to a network
-const SECRET_IN_ENV = 'SBGOGEBRZDDZMTBYQVA74SU3BNTUMPZQ6AJHNIKPM4CMV4ZOUA4Y2H76'; // throwaway fixture key, never sent to a network
+// Throwaway fixture keys are generated at run time so that no secret-shaped
+// string (an S-prefixed 56-character StrKey) is ever committed to the tree;
+// a repository-wide scan for such strings stays clean by construction.
+const SECRET_IN_FILE = Keypair.random().secret();
+const SECRET_IN_ENV = Keypair.random().secret();
 const CONTRACT_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4';
 const LATEST_LEDGER = 1_000_000;
 
@@ -37,7 +40,7 @@ class QuietNotifier implements Notifier {
 // Fake raw JSON-RPC endpoint
 // ---------------------------------------------------------------------------
 
-const INSTANCE_KEY_B64 = (() => {
+const INSTANCE_KEY_B64 = ((): string => {
   const scAddress = xdr.ScAddress.scAddressTypeContract(
     xdr.Hash.fromXDR(Buffer.from(StrKey.decodeContract(CONTRACT_ID))),
   );

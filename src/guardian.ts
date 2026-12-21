@@ -1,6 +1,7 @@
 import {
   Account,
   Keypair,
+  Transaction,
   Operation,
   SorobanDataBuilder,
   StrKey,
@@ -408,7 +409,7 @@ export class TTLGuardian {
 
       const sorobanData = new SorobanDataBuilder().setReadOnly(keys).build();
 
-      const buildTx = (fee: string, data: xdr.SorobanTransactionData) =>
+      const buildTx = (fee: string, data: xdr.SorobanTransactionData): Transaction =>
         new TransactionBuilder(account, {
           fee,
           networkPassphrase: this.config.networkPassphrase,

@@ -1,5 +1,10 @@
 name: CI
 
+# Every step is offline apart from the single `npm ci` install, which talks only
+# to the npm registry (or the runner's npm cache). No test, script or build step
+# performs network I/O: tests inject fake RPC endpoints and the README example
+# checks compile against the local source tree with the repository's own tsc.
+
 on:
   push:
     branches: ["**"]
@@ -8,17 +13,20 @@ on:
 
 jobs:
   lint-typecheck-test:
-    name: Lint, Typecheck & Test
+    name: Lint, Typecheck & Test (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: ["20", "22"]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: ${{ matrix.node-version }}
           cache: "npm"
 
       - name: Install dependencies
@@ -27,8 +35,37 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Lint
+      - name: Lint (warnings are errors)
         run: npm run lint
 
-      - name: Test
-        run: npm test
+      - name: Build
+        run: npm run build
+
+      - name: README example checks
+        run: npm run check:readme-examples
+
+      - name: Test with coverage
+        run: npm test -- --coverage --coverageReporters=text
+
+  fresh-clone:
+    name: Fresh-clone build and test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout into a subdirectory (simulates a fresh clone)
+        uses: actions/checkout@v4
+        with:
+          path: fresh
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          # deliberately no dependency cache: a machine with nothing pre-installed
+
+      - name: Install, build and test with nothing prebuilt
+        working-directory: fresh
+        run: |
+          npm ci
+          npm run build
+          npm test

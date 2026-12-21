@@ -28,7 +28,7 @@ import { EntryReport, FeePayerStatus, GuardianConfig, GuardianReport } from './t
 import { Notifier } from './notifier';
 
 const CONTRACT_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4';
-const FEE_SECRET = 'SBGOGEBRZDDZMTBYQVA74SU3BNTUMPZQ6AJHNIKPM4CMV4ZOUA4Y2H76'; // throwaway fixture key
+const FEE_SECRET = Keypair.random().secret(); // throwaway fixture key, generated at run time
 const WASM_HASH_BYTES = Buffer.alloc(32, 7);
 const LATEST_LEDGER = 1_000_000;
 

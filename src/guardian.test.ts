@@ -11,6 +11,11 @@ import { Notifier } from './notifier';
 import { ledgersToDays, daysToLedgers, FALLBACK_CLOSE_SECONDS } from './ledger';
 import * as fs from 'fs';
 
+import { Keypair } from '@stellar/stellar-sdk';
+
+// Throwaway secret generated at run time; nothing secret-shaped is committed.
+const FIXTURE_SECRET = Keypair.random().secret();
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -18,7 +23,7 @@ import * as fs from 'fs';
 const BASE_CONFIG: GuardianConfig = {
   rpcUrl: 'https://soroban-testnet.stellar.org',
   networkPassphrase: 'Test SDF Network ; September 2015',
-  feePayerSecret: 'SDPB7REPGYLLABHP2MF5BFKVARLA7V53VP4JX3KBODXDMP3T5KNRTY2B', // throwaway test key
+  feePayerSecret: FIXTURE_SECRET, // throwaway test key, generated at run time
   feePayerMinBalanceXlm: 10,
   ledgerCloseSeconds: FALLBACK_CLOSE_SECONDS,
   watchCode: false, // tests in this file do not exercise code-entry watching
@@ -692,7 +697,7 @@ import {
 describe('extendEntry regression — footprint is read-only and extendTo is relative', () => {
   const CONTRACT_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4';
   // A valid throwaway secret for building transactions; never sent to the network.
-  const TEST_SECRET = 'SBGOGEBRZDDZMTBYQVA74SU3BNTUMPZQ6AJHNIKPM4CMV4ZOUA4Y2H76';
+  const TEST_SECRET = FIXTURE_SECRET;
   const FAKE_LATEST_LEDGER = 5_000_000;
 
   /**

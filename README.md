@@ -153,7 +153,8 @@ package from a local checkout (`npm install /path/to/soroban-ttl-guardian`) so t
 import resolves.
 
 ```typescript
-import { Notifier, EntryReport, FeePayerStatus, GuardianReport } from 'soroban-ttl-guardian';
+import { TTLGuardian, Notifier, EntryReport, FeePayerStatus } from 'soroban-ttl-guardian';
+import { loadConfig } from 'soroban-ttl-guardian';
 
 class MySlackNotifier implements Notifier {
   async onCritical(entry: EntryReport): Promise<void> {
@@ -164,7 +165,9 @@ class MySlackNotifier implements Notifier {
   }
 }
 
+const config = loadConfig('./config.json');
 const guardian = new TTLGuardian(config, new MySlackNotifier());
+void guardian;
 ```
 
 The default `ConsoleNotifier` logs to stderr.
